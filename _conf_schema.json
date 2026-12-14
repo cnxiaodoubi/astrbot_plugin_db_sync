@@ -1,0 +1,32 @@
+{
+  "auto_sync": {
+    "description": "连接数据库后自动开启同步（关闭后需手动在面板点击开启）",
+    "type": "bool",
+    "default": true
+  },
+  "mysql_host": {
+    "description": "MySQL 服务器地址",
+    "type": "text",
+    "default": "127.0.0.1"
+  },
+  "mysql_port": {
+    "description": "MySQL 端口",
+    "type": "text",
+    "default": "3306"
+  },
+  "mysql_user": {
+    "description": "MySQL 用户名",
+    "type": "text",
+    "default": "root"
+  },
+  "mysql_password": {
+    "description": "MySQL 密码",
+    "type": "text",
+    "default": ""
+  },
+  "mysql_database": {
+    "description": "MySQL 数据库名（库需要先建好，表会自动创建）",
+    "type": "text",
+    "default": "astrbot_sync"
+  }
+}

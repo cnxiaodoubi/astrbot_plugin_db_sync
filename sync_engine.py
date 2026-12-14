@@ -1,0 +1,910 @@
+"""数据库同步引擎 — SQLite → MySQL 实时同步
+
+核心机制：
+  1. 为每个需要同步的 SQLite 表创建触发器（INSERT/UPDATE/DELETE）
+  2. 触发器将变更记录写入 _sync_queue 表
+  3. 后台任务读取队列推送到 MySQL
+  4. 断线时积压在队列，恢复后按序补推
+  5. 冲突时本地优先覆盖 MySQL（INSERT ... ON DUPLICATE KEY UPDATE）
+"""
+
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger("astrbot_plugin_db_sync")
+
+# ============================================================
+# 配置区
+# ============================================================
+
+# 需要同步的数据库文件（相对于 data 目录）
+# 格式：{ 相对路径: { "prefix": MySQL 表名前缀 } }
+SYNC_DATABASES: dict[str, dict] = {
+    "data_v4.db": {"prefix": "d4"},
+    "plugin_data/astrbot_plugin_cost_control/supplement.db": {"prefix": "cc"},
+    "plugin_data/astrbot_plugin_gamepush/gamepush.sqlite3": {"prefix": "gp"},
+    "plugin_data/astrbot_plugin_angel_memory/pmemory/store.sqlite3": {"prefix": "am"},
+    "plugin_data/astrbot_plugin_angel_heart/caption_cache.db": {"prefix": "ah"},
+    "plugin_data/astrbot_plugin_angel_memory/memory_center/index/simple_memory.db": {"prefix": "sm"},
+    "knowledge_base/kb.db": {"prefix": "kb"},
+}
+
+# 要排除的表（向量库等）
+EXCLUDE_TABLES: set[str] = {
+    "sqlite_sequence",
+    "sqlite_master",
+    "_sync_queue",
+}
+
+# 队列积压上限
+QUEUE_MAX = 10000
+
+# 全量同步每批行数
+FULL_SYNC_BATCH = 1000
+
+# 同步轮询间隔（秒）
+SYNC_INTERVAL = 1.0
+
+# 批量推送条数
+PUSH_BATCH = 200
+
+# 全量同步批量 upsert 行数（多行 VALUES 一次往返）
+UPSERT_BATCH = 100
+
+# 单个变更事件的最大重试次数，超过后放弃并标记同步（防止坏数据无限重试）
+MAX_EVENT_RETRY = 3
+
+# ============================================================
+# 数据结构
+# ============================================================
+
+
+class SyncTask:
+    """一条待同步的变更"""
+
+    def __init__(
+        self,
+        db_path: str,
+        table: str,
+        mysql_table: str,
+        row_id: Any,
+        op: str,  # INSERT / UPDATE / DELETE
+        timestamp: float = 0,
+    ):
+        self.db_path = db_path
+        self.table = table
+        self.mysql_table = mysql_table
+        self.row_id = row_id
+        self.op = op
+        self.timestamp = timestamp or time.time()
+
+
+@dataclass
+class SyncStatus:
+    """同步状态"""
+
+    is_running: bool = False
+    mysql_connected: bool = False
+    last_sync_time: float = 0
+    last_error: str = ""
+    queue_length: int = 0
+    total_pushed: int = 0
+    total_failed: int = 0
+    initial_sync_done: bool = False
+    monitored_tables: int = 0
+    monitored_dbs: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "is_running": self.is_running,
+            "mysql_connected": self.mysql_connected,
+            "last_sync_time": self.last_sync_time,
+            "last_error": self.last_error,
+            "queue_length": self.queue_length,
+            "total_pushed": self.total_pushed,
+            "total_failed": self.total_failed,
+            "initial_sync_done": self.initial_sync_done,
+            "monitored_tables": self.monitored_tables,
+            "monitored_dbs": self.monitored_dbs,
+        }
+
+
+# ============================================================
+# MySQL 写入器
+# ============================================================
+
+
+class MySQLWriter:
+    """负责 MySQL 连接和数据写入"""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        database: str,
+    ):
+        self.host = host
+        self.port = port
+        self.user = user
+        self.password = password
+        self.database = database
+        self._conn = None
+        self._lock = threading.Lock()
+
+    def connect(self) -> bool:
+        """建立连接"""
+        try:
+            import pymysql
+
+            self._conn = pymysql.connect(
+                host=self.host,
+                port=self.port,
+                user=self.user,
+                password=self.password,
+                database=self.database,
+                charset="utf8mb4",
+                autocommit=False,
+                connect_timeout=10,
+                read_timeout=30,
+                write_timeout=30,
+            )
+            logger.info(f"MySQL 已连接: {self.host}:{self.port}/{self.database}")
+            return True
+        except Exception as e:
+            logger.error(f"MySQL 连接失败: {e}")
+            self._conn = None
+            return False
+
+    def disconnect(self):
+        with self._lock:
+            if self._conn:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    @property
+    def is_connected(self) -> bool:
+        if self._conn is None:
+            return False
+        try:
+            self._conn.ping(reconnect=False)
+            return True
+        except Exception:
+            return False
+
+    def ensure_connection(self) -> bool:
+        if self.is_connected:
+            return True
+        return self.connect()
+
+    def _escape_identifier(self, name: str) -> str:
+        """转义 MySQL 标识符"""
+        return f"`{name.replace('`', '``')}`"
+
+    def _sqlite_type_to_mysql(self, col_type: str) -> str:
+        """SQLite 类型映射到 MySQL"""
+        t = (col_type or "TEXT").upper()
+        if "INT" in t:
+            return "BIGINT"
+        if "REAL" in t or "FLOA" in t or "DOUB" in t:
+            return "DOUBLE"
+        if "BOOL" in t:
+            return "TINYINT(1)"
+        if "DATETIME" in t or "TIMESTAMP" in t:
+            return "DATETIME(6)"
+        if "BLOB" in t:
+            return "LONGBLOB"
+        if "CHAR" in t or "CLOB" in t or "TEXT" in t or t == "":
+            return "LONGTEXT"
+        return "LONGTEXT"
+
+    def ensure_table(
+        self, mysql_table: str, sqlite_columns: list[tuple[str, str, bool, Any]]
+    ):
+        """确保 MySQL 端表存在且结构正确（如果已有旧表自动重建）"""
+        with self._lock:
+            cur = self._conn.cursor()
+            col_names = [c[0] for c in sqlite_columns]
+            has_id = "id" in col_names
+
+            # 构建建表 SQL
+            cols_sql = []
+            for name, col_type, notnull, default in sqlite_columns:
+                mysql_type = self._sqlite_type_to_mysql(col_type)
+                if name == "id" and has_id:
+                    mysql_type = "BIGINT"
+                    notnull = True
+                null_sql = "NOT NULL" if notnull else "NULL"
+                cols_sql.append(
+                    f"{self._escape_identifier(name)} {mysql_type} {null_sql}"
+                )
+            pk_sql = ", PRIMARY KEY (`id`)" if has_id else ""
+            sql = (
+                f"CREATE TABLE IF NOT EXISTS {self._escape_identifier(mysql_table)} "
+                f"({', '.join(cols_sql)}{pk_sql}) "
+                f"ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+            )
+
+            # 检查表是否存在
+            cur.execute(
+                "SELECT COUNT(*) FROM information_schema.tables "
+                "WHERE table_schema = %s AND table_name = %s",
+                (self.database, mysql_table),
+            )
+            exists = cur.fetchone()[0] > 0
+
+            if exists:
+                # 检查 id 列类型是否正确
+                if has_id:
+                    cur.execute(
+                        "SELECT column_type, is_nullable FROM information_schema.columns "
+                        "WHERE table_schema = %s AND table_name = %s AND column_name = 'id'",
+                        (self.database, mysql_table),
+                    )
+                    row = cur.fetchone()
+                    if row and ('text' in row[0].lower() or 'blob' in row[0].lower() or row[1] == 'YES'):
+                        # schema 不对，删掉重建
+                        cur.execute(f"DROP TABLE {self._escape_identifier(mysql_table)}")
+                        self._conn.commit()
+                        exists = False
+                        logger.info(f"MySQL 重建表(修复schema): {mysql_table}")
+
+            if not exists:
+                cur.execute(sql)
+                self._conn.commit()
+                logger.info(f"MySQL 建表: {mysql_table}")
+            else:
+                # 补缺失的列
+                cur.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = %s AND table_name = %s",
+                    (self.database, mysql_table),
+                )
+                existing_cols = {r[0] for r in cur.fetchall()}
+                for name, col_type, notnull, default in sqlite_columns:
+                    if name not in existing_cols:
+                        mysql_type = self._sqlite_type_to_mysql(col_type)
+                        null_sql = "NOT NULL" if notnull else "NULL"
+                        cur.execute(
+                            f"ALTER TABLE {self._escape_identifier(mysql_table)} "
+                            f"ADD COLUMN {self._escape_identifier(name)} {mysql_type} {null_sql}"
+                        )
+                        logger.info(f"MySQL 补列: {mysql_table}.{name}")
+                self._conn.commit()
+
+    def upsert_row(self, mysql_table: str, columns: list[str], values: list[Any]):
+        """写入或更新一行（本地优先覆盖）"""
+        with self._lock:
+            cur = self._conn.cursor()
+            cols_sql = ", ".join(self._escape_identifier(c) for c in columns)
+            vals_sql = ", ".join(["%s"] * len(values))
+            updates = ", ".join(
+                f"{self._escape_identifier(c)}=VALUES({self._escape_identifier(c)})"
+                for c in columns
+            )
+            sql = (
+                f"INSERT INTO {self._escape_identifier(mysql_table)} ({cols_sql}) "
+                f"VALUES ({vals_sql}) "
+                f"ON DUPLICATE KEY UPDATE {updates}"
+            )
+            cur.execute(sql, values)
+
+    def upsert_rows(self, mysql_table: str, columns: list[str], rows: list[list[Any]]):
+        """批量写入或更新多行（本地优先覆盖，多行 VALUES 单次往返）"""
+        if not rows:
+            return
+        with self._lock:
+            cur = self._conn.cursor()
+            cols_sql = ", ".join(self._escape_identifier(c) for c in columns)
+            one_row = "(" + ", ".join(["%s"] * len(columns)) + ")"
+            values_sql = ", ".join([one_row] * len(rows))
+            updates = ", ".join(
+                f"{self._escape_identifier(c)}=VALUES({self._escape_identifier(c)})"
+                for c in columns
+            )
+            sql = (
+                f"INSERT INTO {self._escape_identifier(mysql_table)} ({cols_sql}) "
+                f"VALUES {values_sql} "
+                f"ON DUPLICATE KEY UPDATE {updates}"
+            )
+            flat_values = [v for row in rows for v in row]
+            cur.execute(sql, flat_values)
+
+    def delete_row(self, mysql_table: str, id_col: str, id_val: Any):
+        """删除一行"""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                f"DELETE FROM {self._escape_identifier(mysql_table)} "
+                f"WHERE {self._escape_identifier(id_col)} = %s",
+                (id_val,),
+            )
+
+    def commit(self):
+        with self._lock:
+            if self._conn:
+                self._conn.commit()
+
+    def rollback(self):
+        with self._lock:
+            if self._conn:
+                self._conn.rollback()
+
+
+# ============================================================
+# 同步引擎
+# ============================================================
+
+
+class SyncEngine:
+    """核心同步引擎"""
+
+    def __init__(
+        self,
+        data_dir: str,
+        mysql_config: dict[str, Any],
+    ):
+        self.data_dir = data_dir
+        self.status = SyncStatus()
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX * 2)
+        self._running = False
+        self._sync_task: Optional[asyncio.Task] = None
+        self._db_table_cache: dict[str, list[tuple]] = {}  # db_path -> table info
+        self._db_table_names: dict[str, list[str]] = {}  # db_path -> table names
+        self._event_fail_counts: dict[int, int] = {}  # queue_id -> 连续失败次数
+
+        # MySQL writer
+        self.writer = MySQLWriter(**mysql_config)
+
+        # 已安装触发器的表
+        self._triggered_tables: set[str] = set()
+
+    # ----------------------------------------------------------
+    # 初始化
+    # ----------------------------------------------------------
+
+    def discover_tables(self):
+        """扫描所有需要同步的数据库和表"""
+        total_tables = 0
+        total_dbs = 0
+
+        for rel_path, cfg in SYNC_DATABASES.items():
+            db_path = os.path.join(self.data_dir, rel_path)
+            if not os.path.exists(db_path):
+                logger.warning(f"数据库不存在，跳过: {rel_path}")
+                continue
+
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%'"
+                )
+                tables = [
+                    r[0]
+                    for r in cur.fetchall()
+                    if r[0] not in EXCLUDE_TABLES
+                ]
+
+                self._db_table_names[rel_path] = tables
+                self._db_table_cache[rel_path] = {}
+
+                for table in tables:
+                    cur.execute(f'PRAGMA table_info("{table}")')
+                    raw_cols = cur.fetchall()
+                    # PRAGMA table_info: (cid, name, type, notnull, dflt_value, pk)
+                    # 转换为 (name, type, notnull, default) 4元组
+                    cols = [
+                        (r[1], r[2], bool(r[3]), r[4])
+                        for r in raw_cols
+                    ]
+                    self._db_table_cache[rel_path][table] = cols
+                    total_tables += 1
+
+                conn.close()
+                total_dbs += 1
+
+            except Exception as e:
+                logger.error(f"扫描数据库失败 {rel_path}: {e}")
+
+        self.status.monitored_tables = total_tables
+        self.status.monitored_dbs = total_dbs
+        logger.info(f"发现 {total_dbs} 个数据库, {total_tables} 张表需要同步")
+
+    # ----------------------------------------------------------
+    # 触发器安装
+    # ----------------------------------------------------------
+
+    def install_triggers(self):
+        """为每个表安装 SQLite 触发器"""
+        triggered = 0
+
+        for rel_path, tables in self._db_table_names.items():
+            db_path = os.path.join(self.data_dir, rel_path)
+            prefix = SYNC_DATABASES[rel_path]["prefix"]
+
+            try:
+                conn = sqlite3.connect(db_path)
+                conn.execute("PRAGMA journal_mode=WAL")
+                cur = conn.cursor()
+
+                # 确保 _sync_queue 表存在
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS _sync_queue (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        tbl TEXT NOT NULL,
+                        mysql_tbl TEXT NOT NULL,
+                        row_id TEXT NOT NULL,
+                        op TEXT NOT NULL,
+                        ts REAL NOT NULL,
+                        synced INTEGER DEFAULT 0
+                    )
+                    """
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sync_queue_unsynced "
+                    "ON _sync_queue(synced, id)"
+                )
+                conn.commit()
+
+                for table in tables:
+                    mysql_table = f"{prefix}_{table}"
+                    cols = self._db_table_cache[rel_path].get(table, [])
+                    col_names = [c[0] for c in cols]
+                    has_id = "id" in col_names
+
+                    if not has_id:
+                        # 没有 id 列的表，用 rowid
+                        id_expr = "CAST(NEW.rowid AS TEXT)"
+                        id_expr_old = "CAST(OLD.rowid AS TEXT)"
+                    else:
+                        id_expr = "CAST(NEW.id AS TEXT)"
+                        id_expr_old = "CAST(OLD.id AS TEXT)"
+
+                    # INSERT 触发器
+                    trigger_key = f"{rel_path}::{table}"
+                    if trigger_key in self._triggered_tables:
+                        continue
+
+                    cur.execute(
+                        f'DROP TRIGGER IF EXISTS "_sync_ins_{table}"'
+                    )
+                    cur.execute(
+                        f"""
+                        CREATE TRIGGER "_sync_ins_{table}"
+                        AFTER INSERT ON "{table}"
+                        BEGIN
+                            INSERT INTO _sync_queue (tbl, mysql_tbl, row_id, op, ts)
+                            VALUES ('{table}', '{mysql_table}', {id_expr}, 'INSERT', strftime('%s','now'));
+                        END
+                        """
+                    )
+
+                    # UPDATE 触发器
+                    cur.execute(
+                        f'DROP TRIGGER IF EXISTS "_sync_upd_{table}"'
+                    )
+                    cur.execute(
+                        f"""
+                        CREATE TRIGGER "_sync_upd_{table}"
+                        AFTER UPDATE ON "{table}"
+                        BEGIN
+                            INSERT INTO _sync_queue (tbl, mysql_tbl, row_id, op, ts)
+                            VALUES ('{table}', '{mysql_table}', {id_expr}, 'UPDATE', strftime('%s','now'));
+                        END
+                        """
+                    )
+
+                    # DELETE 触发器
+                    cur.execute(
+                        f'DROP TRIGGER IF EXISTS "_sync_del_{table}"'
+                    )
+                    cur.execute(
+                        f"""
+                        CREATE TRIGGER "_sync_del_{table}"
+                        AFTER DELETE ON "{table}"
+                        BEGIN
+                            INSERT INTO _sync_queue (tbl, mysql_tbl, row_id, op, ts)
+                            VALUES ('{table}', '{mysql_table}', {id_expr_old}, 'DELETE', strftime('%s','now'));
+                        END
+                        """
+                    )
+
+                    self._triggered_tables.add(trigger_key)
+                    triggered += 1
+
+                conn.commit()
+                conn.close()
+
+            except Exception as e:
+                logger.error(f"安装触发器失败 {rel_path}: {e}")
+
+        logger.info(f"已安装 {triggered} 个触发器")
+
+    # ----------------------------------------------------------
+    # 初始全量同步
+    # ----------------------------------------------------------
+
+    async def full_sync(self):
+        """初始全量同步：把所有已有数据推到 MySQL"""
+        logger.info("开始初始全量同步...")
+        total_rows = 0
+
+        for rel_path, tables in self._db_table_names.items():
+            db_path = os.path.join(self.data_dir, rel_path)
+            prefix = SYNC_DATABASES[rel_path]["prefix"]
+
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+
+                for table in tables:
+                    mysql_table = f"{prefix}_{table}"
+                    cols_info = self._db_table_cache[rel_path].get(table, [])
+                    if not cols_info:
+                        continue
+
+                    col_names = [c[0] for c in cols_info]
+
+                    # 确保 MySQL 表存在
+                    self.writer.ensure_table(mysql_table, cols_info)
+
+                    # 分批读取并批量推送
+                    offset = 0
+                    while True:
+                        cur.execute(
+                            f'SELECT * FROM "{table}" LIMIT ? OFFSET ?',
+                            (FULL_SYNC_BATCH, offset),
+                        )
+                        rows = cur.fetchall()
+                        if not rows:
+                            break
+
+                        batch: list[list[Any]] = []
+                        for row in rows:
+                            batch.append([row[c] for c in col_names])
+                            if len(batch) >= UPSERT_BATCH:
+                                self.writer.upsert_rows(mysql_table, col_names, batch)
+                                batch = []
+                        if batch:
+                            self.writer.upsert_rows(mysql_table, col_names, batch)
+
+                        self.writer.commit()
+                        total_rows += len(rows)
+                        offset += FULL_SYNC_BATCH
+
+                        # 让出控制权
+                        await asyncio.sleep(0)
+
+                conn.close()
+
+            except Exception as e:
+                logger.error(f"全量同步失败 {rel_path}: {e}")
+                self.writer.rollback()
+
+        self.status.initial_sync_done = True
+        logger.info(f"全量同步完成，共推送 {total_rows} 行")
+
+    # ----------------------------------------------------------
+    # 增量同步（触发器队列）
+    # ----------------------------------------------------------
+
+    async def _read_queue(self) -> list[dict]:
+        """从所有库的 _sync_queue 读取未同步的变更"""
+        events = []
+
+        for rel_path in self._db_table_names:
+            db_path = os.path.join(self.data_dir, rel_path)
+            if not os.path.exists(db_path):
+                continue
+
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT id, tbl, mysql_tbl, row_id, op, ts "
+                    "FROM _sync_queue WHERE synced = 0 ORDER BY id LIMIT ?",
+                    (PUSH_BATCH,),
+                )
+                for r in cur.fetchall():
+                    events.append(
+                        {
+                            "queue_id": r[0],
+                            "table": r[1],
+                            "mysql_table": r[2],
+                            "row_id": r[3],
+                            "op": r[4],
+                            "ts": r[5],
+                            "db_path": rel_path,
+                        }
+                    )
+                conn.close()
+            except Exception as e:
+                logger.debug(f"读取队列失败 {rel_path}: {e}")
+
+        return events
+
+    def _mark_synced(self, db_path: str, queue_ids: list[int]):
+        """标记队列中的记录为已同步"""
+        if not queue_ids:
+            return
+        full_path = os.path.join(self.data_dir, db_path)
+        try:
+            conn = sqlite3.connect(full_path)
+            cur = conn.cursor()
+            placeholders = ",".join(["?"] * len(queue_ids))
+            cur.execute(
+                f"UPDATE _sync_queue SET synced = 1 WHERE id IN ({placeholders})",
+                queue_ids,
+            )
+            conn.commit()
+            # 清理已同步的旧记录（保留最近100条）
+            cur.execute(
+                "DELETE FROM _sync_queue WHERE synced = 1 "
+                "AND id < (SELECT MAX(id) FROM _sync_queue) - 100"
+            )
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            logger.error(f"标记同步状态失败: {e}")
+
+    def _get_row_from_sqlite(
+        self, db_path: str, table: str, row_id: str
+    ) -> Optional[dict]:
+        """从 SQLite 读取一行数据"""
+        full_path = os.path.join(self.data_dir, db_path)
+        try:
+            conn = sqlite3.connect(f"file:{full_path}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+
+            # 尝试 id 列
+            try:
+                cur.execute(f'SELECT * FROM "{table}" WHERE id = ?', (row_id,))
+            except Exception:
+                cur.execute(f'SELECT * FROM "{table}" WHERE rowid = ?', (int(row_id),))
+
+            row = cur.fetchone()
+            conn.close()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.debug(f"读取行失败 {db_path}.{table}#{row_id}: {e}")
+            return None
+
+    async def _process_events(self, events: list[dict]):
+        """处理一批变更事件"""
+        if not events:
+            return
+
+        if not self.writer.ensure_connection():
+            self.status.mysql_connected = False
+            self.status.last_error = "MySQL 连接失败"
+            return
+
+        self.status.mysql_connected = True
+
+        # 按 db_path 分组处理
+        by_db: dict[str, list[dict]] = {}
+        for ev in events:
+            by_db.setdefault(ev["db_path"], []).append(ev)
+
+        for db_path, evs in by_db.items():
+            synced_ids = []
+            for ev in evs:
+                try:
+                    if ev["op"] == "DELETE":
+                        self.writer.delete_row(
+                            ev["mysql_table"], "id", ev["row_id"]
+                        )
+                    else:
+                        row = self._get_row_from_sqlite(
+                            db_path, ev["table"], ev["row_id"]
+                        )
+                        if row:
+                            cols = list(row.keys())
+                            vals = list(row.values())
+                            self.writer.upsert_row(
+                                ev["mysql_table"], cols, vals
+                            )
+                        elif ev["op"] == "UPDATE":
+                            # 行不存在了（可能被删），按删除处理
+                            self.writer.delete_row(
+                                ev["mysql_table"], "id", ev["row_id"]
+                            )
+
+                    synced_ids.append(ev["queue_id"])
+                    self.status.total_pushed += 1
+                    self._event_fail_counts.pop(ev["queue_id"], None)
+
+                except Exception as e:
+                    self.status.total_failed += 1
+                    self.status.last_error = str(e)
+                    fails = self._event_fail_counts.get(ev["queue_id"], 0) + 1
+                    self._event_fail_counts[ev["queue_id"]] = fails
+                    if fails >= MAX_EVENT_RETRY:
+                        # 超过重试上限：放弃该事件并标记同步，防止坏数据无限重试
+                        synced_ids.append(ev["queue_id"])
+                        self._event_fail_counts.pop(ev["queue_id"], None)
+                        logger.error(
+                            f"放弃同步事件 {ev['table']}#{ev['row_id']}（已失败{fails}次）: {e}"
+                        )
+                    else:
+                        logger.error(
+                            f"同步失败 {ev['table']}#{ev['row_id']}（第{fails}次，将重试）: {e}"
+                        )
+
+            self.writer.commit()
+            self._mark_synced(db_path, synced_ids)
+
+        self.status.last_sync_time = time.time()
+
+    # ----------------------------------------------------------
+    # 后台同步循环
+    # ----------------------------------------------------------
+
+    async def _full_sync_single_db(self, rel_path: str):
+        """全量同步单个数据库"""
+        if rel_path not in self._db_table_names:
+            return
+
+        db_path = os.path.join(self.data_dir, rel_path)
+        prefix = SYNC_DATABASES[rel_path]["prefix"]
+
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+
+            for table in self._db_table_names[rel_path]:
+                mysql_table = f"{prefix}_{table}"
+                cols_info = self._db_table_cache[rel_path].get(table, [])
+                if not cols_info:
+                    continue
+                col_names = [c[0] for c in cols_info]
+
+                self.writer.ensure_table(mysql_table, cols_info)
+
+                offset = 0
+                while True:
+                    cur.execute(
+                        f'SELECT * FROM "{table}" LIMIT ? OFFSET ?',
+                        (FULL_SYNC_BATCH, offset),
+                    )
+                    rows = cur.fetchall()
+                    if not rows:
+                        break
+                    batch: list[list[Any]] = []
+                    for row in rows:
+                        batch.append([row[c] for c in col_names])
+                        if len(batch) >= UPSERT_BATCH:
+                            self.writer.upsert_rows(mysql_table, col_names, batch)
+                            batch = []
+                    if batch:
+                        self.writer.upsert_rows(mysql_table, col_names, batch)
+                    self.writer.commit()
+                    offset += FULL_SYNC_BATCH
+                    await asyncio.sleep(0)
+
+            conn.close()
+            logger.info(f"单库全量同步完成: {rel_path}")
+
+        except Exception as e:
+            logger.error(f"单库全量同步失败 {rel_path}: {e}")
+            self.writer.rollback()
+
+    async def _sync_loop(self):
+        """主同步循环（带断线退避）"""
+        logger.info("同步循环已启动")
+        consecutive_failures = 0
+        while self._running:
+            try:
+                events = await self._read_queue()
+                if events:
+                    await self._process_events(events)
+                    consecutive_failures = 0
+                elif not self.writer.ensure_connection():
+                    consecutive_failures += 1
+                    if consecutive_failures <= 3:
+                        logger.warning(f"MySQL 未连接，{30 * min(consecutive_failures, 5)}秒后重试...")
+                    await asyncio.sleep(30 * min(consecutive_failures, 5))
+                    continue
+                else:
+                    consecutive_failures = 0
+
+                self.status.queue_length = sum(
+                    self._get_unsynced_count(rel) for rel in self._db_table_names
+                )
+
+                await asyncio.sleep(SYNC_INTERVAL)
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                consecutive_failures += 1
+                if consecutive_failures <= 3:
+                    logger.error(f"同步循环异常: {e}")
+                self.status.last_error = str(e)
+                await asyncio.sleep(min(30 * consecutive_failures, 120))
+
+        logger.info("同步循环已停止")
+
+    def _get_unsynced_count(self, db_path: str) -> int:
+        full_path = os.path.join(self.data_dir, db_path)
+        try:
+            conn = sqlite3.connect(f"file:{full_path}?mode=ro", uri=True)
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM _sync_queue WHERE synced = 0")
+            n = cur.fetchone()[0]
+            conn.close()
+            return n
+        except Exception:
+            return 0
+
+    # ----------------------------------------------------------
+    # 对外接口
+    # ----------------------------------------------------------
+
+    async def start(self):
+        """启动同步引擎"""
+        if self._running:
+            return
+
+        self._running = True
+
+        # 1. 扫描数据库和表
+        self.discover_tables()
+
+        # 2. 连接 MySQL
+        self.status.mysql_connected = self.writer.connect()
+
+        # 3. 建表 + 初始全量同步
+        if self.status.mysql_connected:
+            try:
+                await self.full_sync()
+            except Exception as e:
+                logger.error(f"全量同步异常: {e}")
+                self.status.last_error = str(e)
+
+        # 4. 安装触发器
+        self.install_triggers()
+
+        # 5. 启动同步循环
+        self._sync_task = asyncio.create_task(self._sync_loop())
+        self.status.is_running = True
+
+        logger.info("数据库同步引擎已启动")
+
+    async def stop(self):
+        """停止同步引擎"""
+        self._running = False
+        if self._sync_task:
+            self._sync_task.cancel()
+            try:
+                await self._sync_task
+            except asyncio.CancelledError:
+                pass
+        self.writer.disconnect()
+        self.status.is_running = False
+        logger.info("数据库同步引擎已停止")
+
+    def get_status(self) -> dict:
+        """获取同步状态"""
+        self.status.queue_length = sum(
+            self._get_unsynced_count(rel) for rel in self._db_table_names
+        )
+        return self.status.to_dict()

@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>数据库同步 - 控制面板</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 20px;
+    min-height: 100vh;
+  }
+  h1 {
+    font-size: 22px;
+    margin-bottom: 20px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .card {
+    background: #1e293b;
+    border-radius: 12px;
+    padding: 16px;
+    border: 1px solid #334155;
+  }
+  .card-label {
+    font-size: 12px;
+    color: #94a3b8;
+    margin-bottom: 4px;
+  }
+  .card-value {
+    font-size: 24px;
+    font-weight: 700;
+    color: #f8fafc;
+  }
+  .card-value.small { font-size: 16px; }
+  .status-dot {
+    display: inline-block;
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    margin-right: 6px;
+  }
+  .dot-green { background: #22c55e; box-shadow: 0 0 6px #22c55e66; }
+  .dot-red { background: #ef4444; box-shadow: 0 0 6px #ef444466; }
+  .dot-yellow { background: #eab308; box-shadow: 0 0 6px #eab30866; }
+
+  .section {
+    background: #1e293b;
+    border-radius: 12px;
+    padding: 20px;
+    margin-bottom: 16px;
+    border: 1px solid #334155;
+  }
+  .section-title {
+    font-size: 16px;
+    font-weight: 600;
+    margin-bottom: 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .form-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .form-group.full { grid-column: 1 / -1; }
+  label {
+    font-size: 12px;
+    color: #94a3b8;
+    font-weight: 500;
+  }
+  input[type="text"], input[type="password"], input[type="number"] {
+    background: #0f172a;
+    border: 1px solid #475569;
+    border-radius: 8px;
+    padding: 10px 12px;
+    color: #e2e8f0;
+    font-size: 14px;
+    outline: none;
+    transition: border-color 0.2s;
+  }
+  input:focus { border-color: #3b82f6; }
+
+  .btn {
+    padding: 10px 20px;
+    border: none;
+    border-radius: 8px;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .btn-primary {
+    background: #3b82f6;
+    color: white;
+  }
+  .btn-primary:hover:not(:disabled) { background: #2563eb; }
+  .btn-success {
+    background: #22c55e;
+    color: white;
+  }
+  .btn-success:hover:not(:disabled) { background: #16a34a; }
+  .btn-warning {
+    background: #f59e0b;
+    color: #1e293b;
+  }
+  .btn-warning:hover:not(:disabled) { background: #d97706; }
+  .btn-danger {
+    background: #ef4444;
+    color: white;
+  }
+  .btn-danger:hover:not(:disabled) { background: #dc2626; }
+  .btn-sm {
+    padding: 6px 14px;
+    font-size: 12px;
+    border-radius: 6px;
+  }
+  .btn-group {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  th, td {
+    padding: 10px 12px;
+    text-align: left;
+    border-bottom: 1px solid #334155;
+    font-size: 13px;
+  }
+  th {
+    color: #94a3b8;
+    font-weight: 500;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  tr:hover { background: #263348; }
+
+  .tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .tag-ok { background: #16a34a22; color: #4ade80; }
+  .tag-warn { background: #f59e0b22; color: #fbbf24; }
+  .tag-error { background: #ef444422; color: #f87171; }
+
+  .log-box {
+    background: #0f172a;
+    border-radius: 8px;
+    padding: 12px;
+    max-height: 150px;
+    overflow-y: auto;
+    font-family: 'Courier New', monospace;
+    font-size: 12px;
+    line-height: 1.8;
+  }
+  .log-item { color: #94a3b8; }
+  .log-item .time { color: #64748b; }
+  .log-item.ok { color: #4ade80; }
+  .log-item.error { color: #f87171; }
+  .log-item.warn { color: #fbbf24; }
+
+  .toast {
+    position: fixed;
+    top: 20px;
+    right: 20px;
+    padding: 12px 24px;
+    border-radius: 8px;
+    color: white;
+    font-size: 14px;
+    font-weight: 500;
+    z-index: 1000;
+    transition: opacity 0.3s;
+  }
+  .toast-success { background: #22c55e; }
+  .toast-error { background: #ef4444; }
+  .toast-info { background: #3b82f6; }
+
+  .spinner {
+    display: inline-block;
+    width: 14px; height: 14px;
+    border: 2px solid #ffffff44;
+    border-top-color: white;
+    border-radius: 50%;
+    animation: spin 0.6s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .toggle-switch {
+    position: relative;
+    display: inline-block;
+    width: 44px;
+    height: 24px;
+  }
+  .toggle-switch input { opacity: 0; width: 0; height: 0; }
+  .toggle-slider {
+    position: absolute;
+    cursor: pointer;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: #475569;
+    transition: 0.3s;
+    border-radius: 24px;
+  }
+  .toggle-slider:before {
+    content: "";
+    position: absolute;
+    height: 18px;
+    width: 18px;
+    left: 3px;
+    bottom: 3px;
+    background: white;
+    transition: 0.3s;
+    border-radius: 50%;
+  }
+  .toggle-switch input:checked + .toggle-slider {
+    background: #22c55e;
+  }
+  .toggle-switch input:checked + .toggle-slider:before {
+    transform: translateX(20px);
+  }
+</style>
+</head>
+<body>
+
+<h1>🗄️ 数据库同步 · 控制面板</h1>
+
+<!-- 状态卡片 -->
+<div class="grid" id="statusCards">
+  <div class="card">
+    <div class="card-label">运行状态</div>
+    <div class="card-value small"><span class="status-dot dot-green" id="runDot"></span><span id="runText">检测中...</span></div>
+  </div>
+  <div class="card">
+    <div class="card-label">MySQL 连接</div>
+    <div class="card-value small"><span class="status-dot dot-green" id="mysqlDot"></span><span id="mysqlText">检测中...</span></div>
+  </div>
+  <div class="card">
+    <div class="card-label">队列积压</div>
+    <div class="card-value" id="queueLen">-</div>
+  </div>
+  <div class="card">
+    <div class="card-label">已推送</div>
+    <div class="card-value" id="totalPushed">-</div>
+  </div>
+  <div class="card">
+    <div class="card-label">失败</div>
+    <div class="card-value" id="totalFailed">-</div>
+  </div>
+  <div class="card">
+    <div class="card-label">监控范围</div>
+    <div class="card-value small" id="monitorInfo">- 库 / - 表</div>
+  </div>
+</div>
+
+<!-- MySQL 配置 -->
+<div class="section">
+  <div class="section-title">⚙️ MySQL 连接配置</div>
+  <div class="form-grid">
+    <div class="form-group">
+      <label>Host</label>
+      <input type="text" id="cfg_host" placeholder="127.0.0.1">
+    </div>
+    <div class="form-group">
+      <label>Port</label>
+      <input type="text" id="cfg_port" placeholder="3306">
+    </div>
+    <div class="form-group">
+      <label>用户名</label>
+      <input type="text" id="cfg_user" placeholder="root">
+    </div>
+    <div class="form-group">
+      <label>密码</label>
+      <input type="password" id="cfg_pass" placeholder="">
+    </div>
+    <div class="form-group full">
+      <label>数据库名</label>
+      <input type="text" id="cfg_db" placeholder="astrbot_sync">
+    </div>
+  </div>
+  <div class="btn-group">
+    <button class="btn btn-primary" onclick="testConnection()">🔌 测试连接</button>
+    <button class="btn btn-success" onclick="saveConfig()">💾 保存配置</button>
+  </div>
+</div>
+
+<!-- 操作区 -->
+<div class="section">
+  <div class="section-title">🔧 操作</div>
+  <div style="margin-bottom:12px;background:#0f172a;padding:12px 16px;border-radius:8px;border:1px solid #475569;display:flex;align-items:center;gap:12px;">
+    <span style="font-size:14px;font-weight:500;">⚡ 自动同步</span>
+    <label class="toggle-switch">
+      <input type="checkbox" id="autoSyncToggle" onchange="toggleAutoSync(this.checked)">
+      <span class="toggle-slider"></span>
+    </label>
+    <span id="autoSyncLabel" style="font-size:12px;color:#94a3b8;">已关闭</span>
+  </div>
+  <div class="btn-group">
+    <button class="btn btn-warning" onclick="restartEngine()" id="btnRestart">🔄 重启引擎</button>
+    <button class="btn btn-danger" onclick="syncAll()" id="btnSyncAll">📥 全量同步所有</button>
+    <button class="btn btn-primary" onclick="reloadConfig()">⚙️ 重载配置</button>
+  </div>
+</div>
+
+<!-- 同步详情 -->
+<div class="section">
+  <div class="section-title">📋 同步详情</div>
+  <table>
+    <thead>
+      <tr>
+        <th>插件名称</th>
+        <th>库文件</th>
+        <th>前缀</th>
+        <th>表数</th>
+        <th>状态</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody id="dbTable">
+      <tr><td colspan="6" style="text-align:center;color:#64748b;">加载中...</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- 最近日志 -->
+<div class="section">
+  <div class="section-title">📝 最近日志</div>
+  <div class="log-box" id="logBox">
+    <div class="log-item"><span class="time">--:--:--</span> 等待数据...</div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast" style="display:none;"></div>
+
+<script src="/api/plugin/page/bridge-sdk.js"></script>
+<script>
+const BASE = '/api/v1/plugins/extensions/astrbot_plugin_db_sync';
+let bridgeView = null;
+
+// 初始化 bridge 认证通道（Dashboard 内嵌 iframe 模式由父窗口带认证转发；
+// 独立打开页面时 bridge 握手会超时，自动降级为 cookie fetch）
+async function initBridge() {
+  try {
+    const view = window.AstrBotPluginView || window.AstrBotPluginPage;
+    if (!view || typeof view.ready !== 'function') return;
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('bridge timeout')), 2000)
+    );
+    await Promise.race([view.ready(), timeout]);
+    bridgeView = view;
+    console.log('[db_sync] 使用 bridge 认证通道');
+  } catch (e) {
+    bridgeView = null;
+    console.log('[db_sync] bridge 不可用，使用 cookie fetch:', e && e.message);
+  }
+}
+
+async function api(path, method, body) {
+  const rel = String(path || '').replace(/^\//, '');
+  if (bridgeView && typeof bridgeView.apiGet === 'function') {
+    return method === 'GET'
+      ? bridgeView.apiGet(rel)
+      : bridgeView.apiPost(rel, body || {});
+  }
+  const opts = {
+    method,
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+  };
+  if (body) opts.body = JSON.stringify(body);
+  const res = await fetch(BASE + path, opts);
+  return res.json();
+}
+
+// 显示提示
+function showToast(msg, type = 'info') {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'toast toast-' + type;
+  t.style.display = 'block';
+  setTimeout(() => { t.style.display = 'none'; }, 3000);
+}
+
+// 刷新状态
+async function refresh() {
+  try {
+    const data = await api('/overview', 'GET');
+    if (!data || data.status === 'error') return;
+    const s = data.status;
+    document.getElementById('runDot').className = 'status-dot ' + (s.is_running ? 'dot-green' : 'dot-red');
+    document.getElementById('runText').textContent = s.is_running ? '运行中' : '已停止';
+    document.getElementById('mysqlDot').className = 'status-dot ' + (s.mysql_connected ? 'dot-green' : 'dot-red');
+    document.getElementById('mysqlText').textContent = s.mysql_connected ? '已连接' : '未连接';
+    document.getElementById('queueLen').textContent = s.queue_length.toLocaleString();
+    document.getElementById('totalPushed').textContent = s.total_pushed.toLocaleString();
+    document.getElementById('totalFailed').textContent = s.total_failed.toLocaleString();
+    document.getElementById('monitorInfo').textContent = s.monitored_dbs + ' 库 / ' + s.monitored_tables + ' 表';
+    const tbody = document.getElementById('dbTable');
+    tbody.innerHTML = '';
+    (data.databases || []).forEach(db => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${db.name}</td><td style="color:#64748b;font-family:monospace;">${db.db_file}</td><td><code style="background:#334155;padding:2px 6px;border-radius:4px;">${db.prefix}</code></td><td>${db.table_count}</td><td><span class="tag tag-ok">正常</span></td><td><button class="btn btn-primary btn-sm" onclick="syncTable('${db.prefix}', this)">同步</button></td>`;
+      tbody.appendChild(tr);
+    });
+    if (data.config) {
+      document.getElementById('cfg_host').value = data.config.mysql_host || '';
+      document.getElementById('cfg_port').value = data.config.mysql_port || '';
+      document.getElementById('cfg_user').value = data.config.mysql_user || '';
+      document.getElementById('cfg_pass').value = data.config.mysql_password || '';
+      document.getElementById('cfg_db').value = data.config.mysql_database || '';
+    }
+    if (data.logs?.length > 0) {
+      const logBox = document.getElementById('logBox');
+      logBox.innerHTML = '';
+      data.logs.forEach(log => {
+        const div = document.createElement('div');
+        div.className = 'log-item ' + (log.level === 'error' ? 'error' : log.level === 'warn' ? 'warn' : 'ok');
+        div.innerHTML = `<span class="time">${log.time}</span> ${log.message}`;
+        logBox.appendChild(div);
+      });
+    }
+  } catch (e) { console.error('刷新失败:', e); }
+}
+
+// 测试连接
+async function testConnection() {
+  const body = {
+    mysql_host: document.getElementById('cfg_host').value,
+    mysql_port: document.getElementById('cfg_port').value,
+    mysql_user: document.getElementById('cfg_user').value,
+    mysql_password: document.getElementById('cfg_pass').value,
+    mysql_database: document.getElementById('cfg_db').value,
+  };
+  try {
+    const data = await api('/test_connection', 'POST', body);
+    showToast(data.message, data.ok ? 'success' : 'error');
+  } catch (e) { showToast('请求失败', 'error'); }
+}
+
+// 保存配置
+async function saveConfig() {
+  const body = {
+    mysql_host: document.getElementById('cfg_host').value,
+    mysql_port: document.getElementById('cfg_port').value,
+    mysql_user: document.getElementById('cfg_user').value,
+    mysql_password: document.getElementById('cfg_pass').value,
+    mysql_database: document.getElementById('cfg_db').value,
+  };
+  try {
+    const data = await api('/config', 'POST', body);
+    showToast(data.message || (data.ok ? '已保存' : '保存失败'), data.ok ? 'success' : 'error');
+  } catch (e) {
+    showToast('网络错误: ' + (e && e.message ? e.message : e), 'error');
+  }
+}
+
+// 同步指定库
+async function syncTable(prefix, btn) {
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span>';
+  try {
+    const data = await api('/sync_table', 'POST', { prefix });
+    showToast(data.message, data.ok ? 'success' : 'error');
+  } catch (e) { showToast('同步失败', 'error'); }
+  btn.disabled = false;
+  btn.textContent = '同步';
+  refresh();
+}
+
+// 全量同步
+async function syncAll() {
+  const btn = document.getElementById('btnSyncAll');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> 同步中...';
+  try {
+    const data = await api('/sync_all', 'POST');
+    showToast(data.message, data.ok ? 'success' : 'error');
+  } catch (e) { showToast('同步失败', 'error'); }
+  btn.disabled = false;
+  btn.innerHTML = '📥 全量同步所有';
+  refresh();
+}
+
+// 重启引擎
+async function restartEngine() {
+  const btn = document.getElementById('btnRestart');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> 重启中...';
+  try {
+    const data = await api('/restart', 'POST');
+    showToast(data.message, 'info');
+  } catch (e) { showToast('重启失败', 'error'); }
+  btn.disabled = false;
+  btn.innerHTML = '🔄 重启引擎';
+  refresh();
+}
+
+// 开关自动同步
+async function toggleAutoSync(enable) {
+  const label = document.getElementById('autoSyncLabel');
+  try {
+    const data = await api('/toggle_auto_sync', 'POST', { enable });
+    label.textContent = enable ? '已开启' : '已关闭';
+    label.style.color = enable ? '#4ade80' : '#94a3b8';
+    showToast(data.message, 'success');
+  } catch (e) {
+    showToast('操作失败', 'error');
+    document.getElementById('autoSyncToggle').checked = !enable;
+  }
+}
+
+// 重载配置
+async function reloadConfig() {
+  showToast('配置已重载，请重启引擎生效', 'info');
+}
+
+// 初始化（先建立 bridge 认证通道，再开始刷新）
+(async () => {
+  await initBridge();
+  refresh();
+  setInterval(refresh, 3000);
+})();
+
+</script>
+</body>
+</html>
