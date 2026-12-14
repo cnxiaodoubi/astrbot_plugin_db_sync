@@ -403,6 +403,28 @@ async function api(path, method, body) {
   return res.json();
 }
 
+// MySQL 配置表单字段映射：用户正在编辑的字段不被自动刷新覆盖
+const CFG_FIELDS = {
+  cfg_host: 'mysql_host',
+  cfg_port: 'mysql_port',
+  cfg_user: 'mysql_user',
+  cfg_pass: 'mysql_password',
+  cfg_db: 'mysql_database',
+};
+const dirtyFields = new Set();
+Object.keys(CFG_FIELDS).forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('input', () => dirtyFields.add(id));
+});
+
+function fillConfigForm(config) {
+  for (const [id, key] of Object.entries(CFG_FIELDS)) {
+    if (dirtyFields.has(id)) continue;
+    const el = document.getElementById(id);
+    if (el) el.value = config[key] || '';
+  }
+}
+
 // 显示提示
 function showToast(msg, type = 'info') {
   const t = document.getElementById('toast');
@@ -441,11 +463,7 @@ async function refresh() {
       tbody.appendChild(tr);
     });
     if (data.config) {
-      document.getElementById('cfg_host').value = data.config.mysql_host || '';
-      document.getElementById('cfg_port').value = data.config.mysql_port || '';
-      document.getElementById('cfg_user').value = data.config.mysql_user || '';
-      document.getElementById('cfg_pass').value = data.config.mysql_password || '';
-      document.getElementById('cfg_db').value = data.config.mysql_database || '';
+      fillConfigForm(data.config);
     }
     if (data.logs?.length > 0) {
       const logBox = document.getElementById('logBox');
@@ -486,6 +504,10 @@ async function saveConfig() {
   };
   try {
     const data = await api('/config', 'POST', body);
+    if (data.ok) {
+      dirtyFields.clear();  // 保存成功后恢复自动回填
+      fillConfigForm(body);
+    }
     showToast(data.message || (data.ok ? '已保存' : '保存失败'), data.ok ? 'success' : 'error');
   } catch (e) {
     showToast('网络错误: ' + (e && e.message ? e.message : e), 'error');
