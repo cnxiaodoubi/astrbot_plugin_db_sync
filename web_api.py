@@ -14,7 +14,9 @@ from typing import Any
 logger = logging.getLogger("astrbot_plugin_db_sync")
 
 
-def register_web_apis(context, get_engine, get_config, save_config, set_auto_sync=None):
+def register_web_apis(
+    context, get_engine, get_config, save_config, set_auto_sync=None, restart_engine=None
+):
     """注册所有 Web API 路由"""
 
     async def overview(**kwargs):
@@ -98,6 +100,12 @@ def register_web_apis(context, get_engine, get_config, save_config, set_auto_syn
             if not ok:
                 return {"ok": False, "message": "没有可保存的有效配置项"}
             logger.info("配置保存成功")
+            # 配置变更后自动重启引擎，让新配置立即生效
+            if restart_engine is not None:
+                try:
+                    await restart_engine()
+                except Exception as e:
+                    logger.warning(f"保存后自动重启引擎失败(可手动重启): {e}")
             return {"ok": True, "message": "配置已保存"}
         except Exception as e:
             logger.error(f"保存配置异常: {e}")

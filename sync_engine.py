@@ -141,8 +141,8 @@ class MySQLWriter:
         self._conn = None
         self._lock = threading.Lock()
 
-    def connect(self) -> bool:
-        """建立连接"""
+    def connect(self, log_failure: bool = True) -> bool:
+        """建立连接（log_failure=False 时静默失败，用于高频重试路径）"""
         try:
             import pymysql
 
@@ -161,7 +161,8 @@ class MySQLWriter:
             logger.info(f"MySQL 已连接: {self.host}:{self.port}/{self.database}")
             return True
         except Exception as e:
-            logger.error(f"MySQL 连接失败: {e}")
+            if log_failure:
+                logger.error(f"MySQL 连接失败: {e}")
             self._conn = None
             return False
 
@@ -184,10 +185,10 @@ class MySQLWriter:
         except Exception:
             return False
 
-    def ensure_connection(self) -> bool:
+    def ensure_connection(self, log_failure: bool = True) -> bool:
         if self.is_connected:
             return True
-        return self.connect()
+        return self.connect(log_failure=log_failure)
 
     def _escape_identifier(self, name: str) -> str:
         """转义 MySQL 标识符"""
@@ -691,7 +692,7 @@ class SyncEngine:
         if not events:
             return
 
-        if not self.writer.ensure_connection():
+        if not self.writer.ensure_connection(log_failure=False):
             self.status.mysql_connected = False
             self.status.last_error = "MySQL 连接失败"
             return
@@ -813,18 +814,23 @@ class SyncEngine:
         consecutive_failures = 0
         while self._running:
             try:
+                # 先确保 MySQL 连接：失败统一退避重试，日志只报前几次（防止刷屏）
+                if not self.writer.ensure_connection(log_failure=consecutive_failures < 3):
+                    self.status.mysql_connected = False
+                    self.status.last_error = "MySQL 连接失败"
+                    consecutive_failures += 1
+                    wait = 30 * min(consecutive_failures, 4)
+                    if consecutive_failures <= 3:
+                        logger.warning(f"MySQL 未连接，{wait}秒后重试...")
+                    await asyncio.sleep(wait)
+                    continue
+
+                self.status.mysql_connected = True
+                consecutive_failures = 0
+
                 events = await self._read_queue()
                 if events:
                     await self._process_events(events)
-                    consecutive_failures = 0
-                elif not self.writer.ensure_connection():
-                    consecutive_failures += 1
-                    if consecutive_failures <= 3:
-                        logger.warning(f"MySQL 未连接，{30 * min(consecutive_failures, 5)}秒后重试...")
-                    await asyncio.sleep(30 * min(consecutive_failures, 5))
-                    continue
-                else:
-                    consecutive_failures = 0
 
                 self.status.queue_length = sum(
                     self._get_unsynced_count(rel) for rel in self._db_table_names
@@ -865,6 +871,7 @@ class SyncEngine:
             return
 
         self._running = True
+        self.status.is_running = True
 
         # 1. 扫描数据库和表
         self.discover_tables()

@@ -96,6 +96,7 @@ class DBSyncPlugin(Star):
                 get_config=self._read_mysql_config,
                 save_config=self._save_config,
                 set_auto_sync=self._set_auto_sync,
+                restart_engine=self._apply_config_and_restart,
             )
         except Exception as e:
             logger.error(f"注册 Web API 失败: {e}")
@@ -120,6 +121,21 @@ class DBSyncPlugin(Star):
             await engine.start()
         except Exception as e:
             logger.error(f"引擎启动失败: {e}")
+
+    async def _apply_config_and_restart(self):
+        """配置保存后重建引擎（让新的 MySQL 配置立即生效）"""
+        try:
+            if self.engine:
+                await self.engine.stop()
+        except Exception as e:
+            logger.warning(f"停止旧引擎时出错(忽略): {e}")
+        self.engine = None
+        try:
+            engine = await self._ensure_engine()
+            self._start_task = asyncio.create_task(self._start_engine_in_background(engine))
+            logger.info("引擎已按新配置重启")
+        except Exception as e:
+            logger.error(f"按新配置重启引擎失败: {e}")
 
     def _set_auto_sync(self, enable: bool) -> bool:
         """切换自动同步开关（写入配置文件并同步内存，与插件设置页联动）"""
