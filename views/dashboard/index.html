@@ -426,6 +426,13 @@ async function refresh() {
     document.getElementById('totalPushed').textContent = s.total_pushed.toLocaleString();
     document.getElementById('totalFailed').textContent = s.total_failed.toLocaleString();
     document.getElementById('monitorInfo').textContent = s.monitored_dbs + ' 库 / ' + s.monitored_tables + ' 表';
+    // 自动同步开关与插件设置联动：以配置值为准回显
+    const autoSync = s.auto_sync !== undefined ? s.auto_sync : true;
+    const toggleEl = document.getElementById('autoSyncToggle');
+    if (toggleEl.checked !== autoSync) toggleEl.checked = autoSync;
+    const autoSyncLabel = document.getElementById('autoSyncLabel');
+    autoSyncLabel.textContent = autoSync ? '已开启' : '已关闭';
+    autoSyncLabel.style.color = autoSync ? '#4ade80' : '#94a3b8';
     const tbody = document.getElementById('dbTable');
     tbody.innerHTML = '';
     (data.databases || []).forEach(db => {

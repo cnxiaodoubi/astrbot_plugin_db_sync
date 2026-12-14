@@ -14,7 +14,7 @@ from typing import Any
 logger = logging.getLogger("astrbot_plugin_db_sync")
 
 
-def register_web_apis(context, get_engine, get_config, save_config):
+def register_web_apis(context, get_engine, get_config, save_config, set_auto_sync=None):
     """注册所有 Web API 路由"""
 
     async def overview(**kwargs):
@@ -64,6 +64,7 @@ def register_web_apis(context, get_engine, get_config, save_config):
                 "initial_sync_done": status["initial_sync_done"],
                 "monitored_tables": status["monitored_tables"],
                 "monitored_dbs": status["monitored_dbs"],
+                "auto_sync": bool(config.get("auto_sync", True)),
             },
             "databases": databases,
             "config": config,
@@ -160,16 +161,21 @@ def register_web_apis(context, get_engine, get_config, save_config):
             data = await request.json(default={})
         except Exception:
             data = {}
-        enable = data.get("enable", True)
+        enable = bool(data.get("enable", True))
+        # 写入配置文件（与插件设置页联动）
+        if set_auto_sync is not None:
+            set_auto_sync(enable)
         engine = await get_engine()
         if enable:
             engine._running = True
+            engine.status.is_running = True
             if engine._sync_task is None or engine._sync_task.done():
                 engine._sync_task = asyncio.create_task(engine._sync_loop())
-            return {"ok": True, "message": "自动同步已开启"}
+            return {"ok": True, "message": "自动同步已开启（已同步到插件设置）"}
         else:
             engine._running = False
-            return {"ok": True, "message": "自动同步已关闭"}
+            engine.status.is_running = False
+            return {"ok": True, "message": "自动同步已关闭（已同步到插件设置）"}
 
     # 注册路由
     apis = [

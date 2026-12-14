@@ -1,6 +1,6 @@
 {
   "auto_sync": {
-    "description": "连接数据库后自动开启同步（关闭后需手动在面板点击开启）",
+    "description": "连接数据库后自动开启同步（与控制面板的「自动同步」开关联动，任一处修改都会同步）",
     "type": "bool",
     "default": true
   },

@@ -95,6 +95,7 @@ class DBSyncPlugin(Star):
                 get_engine=self._ensure_engine,
                 get_config=self._read_mysql_config,
                 save_config=self._save_config,
+                set_auto_sync=self._set_auto_sync,
             )
         except Exception as e:
             logger.error(f"注册 Web API 失败: {e}")
@@ -119,6 +120,34 @@ class DBSyncPlugin(Star):
             await engine.start()
         except Exception as e:
             logger.error(f"引擎启动失败: {e}")
+
+    def _set_auto_sync(self, enable: bool) -> bool:
+        """切换自动同步开关（写入配置文件并同步内存，与插件设置页联动）"""
+        import json
+        config_path = os.path.join(
+            os.path.dirname(__file__), "..", "..", "config", "astrbot_plugin_db_sync_config.json"
+        )
+        config_path = os.path.normpath(config_path)
+
+        data = {}
+        try:
+            with open(config_path, encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except Exception:
+            pass
+        data["auto_sync"] = bool(enable)
+        try:
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            logger.error(f"保存 auto_sync 失败: {e}")
+            return False
+
+        # 同步到内存 self.config（和插件设置页共用同一对象）
+        if hasattr(self.config, "__setitem__"):
+            self.config["auto_sync"] = bool(enable)
+        logger.info(f"自动同步开关已切换: {'开启' if enable else '关闭'}（配置已同步）")
+        return True
 
     def _save_config(self, mysql_host=None, mysql_port=None, mysql_user=None, mysql_password=None, mysql_database=None) -> bool:
         """保存 MySQL 配置（同时更新内存 self.config 和磁盘文件）。
