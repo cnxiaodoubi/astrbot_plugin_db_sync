@@ -175,11 +175,12 @@ def register_web_apis(
             set_auto_sync(enable)
         engine = await get_engine()
         if enable:
-            engine._running = True
+            if engine._running and engine._sync_task is not None and not engine._sync_task.done():
+                return {"ok": True, "message": "自动同步已在运行"}
             engine.status.is_running = True
-            if engine._sync_task is None or engine._sync_task.done():
-                engine._sync_task = asyncio.create_task(engine._sync_loop())
-            return {"ok": True, "message": "自动同步已开启（已同步到插件设置）"}
+            # 走完整启动流程（建表 + 全量同步 + 触发器 + 同步循环），防止向未建的表推送
+            asyncio.create_task(engine.start())
+            return {"ok": True, "message": "自动同步已开启（正在后台建表/同步）"}
         else:
             engine._running = False
             engine.status.is_running = False

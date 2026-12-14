@@ -211,6 +211,16 @@ class MySQLWriter:
             return "LONGTEXT"
         return "LONGTEXT"
 
+    def _id_mysql_type(self, col_type: str) -> str:
+        """id 主键列的类型映射（id 可能是整数、字符串或浮点，需与 SQLite 实际类型匹配）"""
+        t = (col_type or "").upper()
+        if "INT" in t:
+            return "BIGINT"
+        if "REAL" in t or "FLOA" in t or "DOUB" in t:
+            return "DOUBLE"
+        # TEXT/CHAR/BLOB 等：MySQL 主键不能用 TEXT，用 VARCHAR（utf8mb4 索引上限 191）
+        return "VARCHAR(191)"
+
     def ensure_table(
         self, mysql_table: str, sqlite_columns: list[tuple[str, str, bool, Any]]
     ):
@@ -219,13 +229,17 @@ class MySQLWriter:
             cur = self._conn.cursor()
             col_names = [c[0] for c in sqlite_columns]
             has_id = "id" in col_names
+            id_sqlite_type = ""
+            for name, col_type, _notnull, _default in sqlite_columns:
+                if name == "id":
+                    id_sqlite_type = col_type or ""
 
             # 构建建表 SQL
             cols_sql = []
             for name, col_type, notnull, default in sqlite_columns:
                 mysql_type = self._sqlite_type_to_mysql(col_type)
                 if name == "id" and has_id:
-                    mysql_type = "BIGINT"
+                    mysql_type = self._id_mysql_type(col_type)
                     notnull = True
                 null_sql = "NOT NULL" if notnull else "NULL"
                 cols_sql.append(
@@ -255,7 +269,10 @@ class MySQLWriter:
                         (self.database, mysql_table),
                     )
                     row = cur.fetchone()
-                    if row and ('text' in row[0].lower() or 'blob' in row[0].lower() or row[1] == 'YES'):
+                    expected = self._id_mysql_type(id_sqlite_type)
+                    actual = (row[0].split("(")[0].strip().upper() if row else "")
+                    expected_base = expected.split("(")[0].strip().upper()
+                    if row and (actual != expected_base or row[1] == 'YES'):
                         # schema 不对，删掉重建
                         cur.execute(f"DROP TABLE {self._escape_identifier(mysql_table)}")
                         self._conn.commit()
@@ -707,47 +724,62 @@ class SyncEngine:
         for db_path, evs in by_db.items():
             synced_ids = []
             for ev in evs:
-                try:
-                    if ev["op"] == "DELETE":
-                        self.writer.delete_row(
-                            ev["mysql_table"], "id", ev["row_id"]
-                        )
-                    else:
-                        row = self._get_row_from_sqlite(
-                            db_path, ev["table"], ev["row_id"]
-                        )
-                        if row:
-                            cols = list(row.keys())
-                            vals = list(row.values())
-                            self.writer.upsert_row(
-                                ev["mysql_table"], cols, vals
-                            )
-                        elif ev["op"] == "UPDATE":
-                            # 行不存在了（可能被删），按删除处理
+                for attempt in (1, 2):
+                    try:
+                        if ev["op"] == "DELETE":
                             self.writer.delete_row(
                                 ev["mysql_table"], "id", ev["row_id"]
                             )
+                        else:
+                            row = self._get_row_from_sqlite(
+                                db_path, ev["table"], ev["row_id"]
+                            )
+                            if row:
+                                cols = list(row.keys())
+                                vals = list(row.values())
+                                self.writer.upsert_row(
+                                    ev["mysql_table"], cols, vals
+                                )
+                            elif ev["op"] == "UPDATE":
+                                # 行不存在了（可能被删），按删除处理
+                                self.writer.delete_row(
+                                    ev["mysql_table"], "id", ev["row_id"]
+                                )
 
-                    synced_ids.append(ev["queue_id"])
-                    self.status.total_pushed += 1
-                    self._event_fail_counts.pop(ev["queue_id"], None)
-
-                except Exception as e:
-                    self.status.total_failed += 1
-                    self.status.last_error = str(e)
-                    fails = self._event_fail_counts.get(ev["queue_id"], 0) + 1
-                    self._event_fail_counts[ev["queue_id"]] = fails
-                    if fails >= MAX_EVENT_RETRY:
-                        # 超过重试上限：放弃该事件并标记同步，防止坏数据无限重试
                         synced_ids.append(ev["queue_id"])
+                        self.status.total_pushed += 1
                         self._event_fail_counts.pop(ev["queue_id"], None)
-                        logger.error(
-                            f"放弃同步事件 {ev['table']}#{ev['row_id']}（已失败{fails}次）: {e}"
-                        )
-                    else:
-                        logger.error(
-                            f"同步失败 {ev['table']}#{ev['row_id']}（第{fails}次，将重试）: {e}"
-                        )
+                        break
+
+                    except Exception as e:
+                        err = str(e)
+                        # 目标表不存在（1146）：自动建表后重试一次
+                        if attempt == 1 and ("doesn't exist" in err or "1146" in err):
+                            try:
+                                cols_info = self._db_table_cache.get(db_path, {}).get(ev["table"], [])
+                                if cols_info:
+                                    self.writer.ensure_table(ev["mysql_table"], cols_info)
+                                    logger.info(f"自动建表后重试: {ev['mysql_table']}")
+                                    continue
+                            except Exception as e2:
+                                logger.error(f"自动建表失败 {ev['mysql_table']}: {e2}")
+
+                        self.status.total_failed += 1
+                        self.status.last_error = err
+                        fails = self._event_fail_counts.get(ev["queue_id"], 0) + 1
+                        self._event_fail_counts[ev["queue_id"]] = fails
+                        if fails >= MAX_EVENT_RETRY:
+                            # 超过重试上限：放弃该事件并标记同步，防止坏数据无限重试
+                            synced_ids.append(ev["queue_id"])
+                            self._event_fail_counts.pop(ev["queue_id"], None)
+                            logger.error(
+                                f"放弃同步事件 {ev['table']}#{ev['row_id']}（已失败{fails}次）: {e}"
+                            )
+                        else:
+                            logger.error(
+                                f"同步失败 {ev['table']}#{ev['row_id']}（第{fails}次，将重试）: {e}"
+                            )
+                        break
 
             self.writer.commit()
             self._mark_synced(db_path, synced_ids)
