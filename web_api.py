@@ -113,7 +113,7 @@ def register_web_apis(context, get_engine, get_config, save_config, set_auto_syn
         from .sync_engine import MySQLWriter
         writer = MySQLWriter(
             host=data.get("mysql_host", "127.0.0.1"),
-            port=int(data.get("mysql_port", 3306)),
+            port=int(data.get("mysql_port") or 3306),
             user=data.get("mysql_user", "root"),
             password=data.get("mysql_password", ""),
             database=data.get("mysql_database", "astrbot_sync"),

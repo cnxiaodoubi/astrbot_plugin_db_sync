@@ -67,7 +67,7 @@ class DBSyncPlugin(Star):
                 data_dir=data_dir,
                 mysql_config={
                     "host": self.config.get("mysql_host", "127.0.0.1"),
-                    "port": int(self.config.get("mysql_port", 3306)),
+                    "port": int(self.config.get("mysql_port") or 3306),
                     "user": self.config.get("mysql_user", "root"),
                     "password": self.config.get("mysql_password", ""),
                     "database": self.config.get("mysql_database", "astrbot_sync"),
