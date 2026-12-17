@@ -1,7 +1,7 @@
 name: astrbot_plugin_db_sync
 display_name: 数据库同步
 description: 将本地 SQLite 数据库实时同步到外部 MySQL 数据库，支持全表同步、断线重连、本地优先覆盖
-version: 1.2.0
+version: 1.3.0
 astrbot_version: ">=4.25.5"
 plugin_type: plugin
 author: cnxiaodoubi
