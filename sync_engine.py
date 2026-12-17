@@ -221,30 +221,48 @@ class MySQLWriter:
         return "VARCHAR(191)"
 
     def ensure_table(
-        self, mysql_table: str, sqlite_columns: list[tuple[str, str, bool, Any]]
+        self,
+        mysql_table: str,
+        sqlite_columns: list[tuple[str, str, bool, Any]],
+        pk_cols: list[str] | None = None,
     ):
-        """确保 MySQL 端表存在且结构正确（如果已有旧表自动重建）"""
+        """确保 MySQL 端表存在且结构正确（主键不符或旧表 schema 有问题自动重建）。
+
+        主键策略与行标识一致：id 列 > SQLite 真实主键 > _sync_rowid 兜底列。
+        """
         with self._lock:
             cur = self._conn.cursor()
             col_names = [c[0] for c in sqlite_columns]
             has_id = "id" in col_names
+            pk_cols = list(pk_cols or [])
+            use_rowid = not has_id and not pk_cols
+            if has_id:
+                key_cols = ["id"]
+            elif pk_cols:
+                key_cols = pk_cols
+            else:
+                key_cols = ["_sync_rowid"]
+
             id_sqlite_type = ""
             for name, col_type, _notnull, _default in sqlite_columns:
                 if name == "id":
                     id_sqlite_type = col_type or ""
 
-            # 构建建表 SQL
+            # 构建建表 SQL（主键列强制 NOT NULL 并用主键安全类型）
             cols_sql = []
             for name, col_type, notnull, default in sqlite_columns:
                 mysql_type = self._sqlite_type_to_mysql(col_type)
-                if name == "id" and has_id:
+                if name in key_cols:
                     mysql_type = self._id_mysql_type(col_type)
                     notnull = True
                 null_sql = "NOT NULL" if notnull else "NULL"
                 cols_sql.append(
                     f"{self._escape_identifier(name)} {mysql_type} {null_sql}"
                 )
-            pk_sql = ", PRIMARY KEY (`id`)" if has_id else ""
+            if use_rowid:
+                cols_sql.append("`_sync_rowid` BIGINT NOT NULL")
+            pk_list = ", ".join(self._escape_identifier(c) for c in key_cols)
+            pk_sql = f", PRIMARY KEY ({pk_list})"
             sql = (
                 f"CREATE TABLE IF NOT EXISTS {self._escape_identifier(mysql_table)} "
                 f"({', '.join(cols_sql)}{pk_sql}) "
@@ -260,8 +278,20 @@ class MySQLWriter:
             exists = cur.fetchone()[0] > 0
 
             if exists:
-                # 检查 id 列类型是否正确
-                if has_id:
+                need_rebuild = False
+                # 主键必须与行标识策略一致（含无主键旧表迁移到 _sync_rowid）
+                cur.execute(
+                    "SELECT column_name FROM information_schema.key_column_usage "
+                    "WHERE table_schema = %s AND table_name = %s "
+                    "AND constraint_name = 'PRIMARY' ORDER BY ordinal_position",
+                    (self.database, mysql_table),
+                )
+                actual_pk = [r[0] for r in cur.fetchall()]
+                if sorted(actual_pk) != sorted(key_cols):
+                    need_rebuild = True
+
+                # id 列类型必须与 SQLite 实际类型匹配
+                if not need_rebuild and has_id:
                     cur.execute(
                         "SELECT column_type, is_nullable FROM information_schema.columns "
                         "WHERE table_schema = %s AND table_name = %s AND column_name = 'id'",
@@ -272,11 +302,14 @@ class MySQLWriter:
                     actual = (row[0].split("(")[0].strip().upper() if row else "")
                     expected_base = expected.split("(")[0].strip().upper()
                     if row and (actual != expected_base or row[1] == 'YES'):
-                        # schema 不对，删掉重建
-                        cur.execute(f"DROP TABLE {self._escape_identifier(mysql_table)}")
-                        self._conn.commit()
-                        exists = False
-                        logger.info(f"MySQL 重建表(修复schema): {mysql_table}")
+                        need_rebuild = True
+
+                if need_rebuild:
+                    # schema 不对，删掉重建（本地优先，全量会重新灌入）
+                    cur.execute(f"DROP TABLE {self._escape_identifier(mysql_table)}")
+                    self._conn.commit()
+                    exists = False
+                    logger.info(f"MySQL 重建表(修复schema): {mysql_table}")
 
             if not exists:
                 cur.execute(sql)
@@ -339,13 +372,13 @@ class MySQLWriter:
             flat_values = [v for row in rows for v in row]
             cur.execute(sql, flat_values)
 
-    def delete_row(self, mysql_table: str, id_col: str, id_val: Any):
-        """删除一行"""
+    def delete_row(self, mysql_table: str, where_sql: str, id_val: Any):
+        """按行标识删除一行（where_sql 为匹配条件，如 `id` = %s）"""
         with self._lock:
             cur = self._conn.cursor()
             cur.execute(
                 f"DELETE FROM {self._escape_identifier(mysql_table)} "
-                f"WHERE {self._escape_identifier(id_col)} = %s",
+                f"WHERE {where_sql}",
                 (id_val,),
             )
 
@@ -380,6 +413,7 @@ class SyncEngine:
         self._sync_task: Optional[asyncio.Task] = None
         self._db_table_cache: dict[str, list[tuple]] = {}  # db_path -> table info
         self._db_table_names: dict[str, list[str]] = {}  # db_path -> table names
+        self._db_table_pk: dict[str, dict[str, list[str]]] = {}  # db_path -> table -> 主键列(有序)
         self._event_fail_counts: dict[int, int] = {}  # queue_id -> 连续失败次数
 
         # MySQL writer
@@ -391,6 +425,46 @@ class SyncEngine:
     # ----------------------------------------------------------
     # 初始化
     # ----------------------------------------------------------
+
+    def _pk_cols_of(self, rel_path: str, table: str) -> list[str]:
+        """获取表的真实主键列（有序）"""
+        return self._db_table_pk.get(rel_path, {}).get(table, [])
+
+    def _row_key_sqlite_expr(self, table: str, rel_path: str, alias: str) -> str:
+        """SQLite 侧行标识表达式（alias 为 NEW / OLD）。
+
+        三级策略：id 列 > 真实主键（多列拼接）> rowid 兜底。
+        注意：WITHOUT ROWID 表没有 rowid，必须用真实主键，否则触发器报
+        "no such column: OLD.rowid" 并破坏原插件业务。
+        """
+        cols = self._db_table_cache.get(rel_path, {}).get(table, [])
+        col_names = [c[0] for c in cols]
+        pk_cols = self._pk_cols_of(rel_path, table)
+        if "id" in col_names:
+            return f'CAST({alias}."id" AS TEXT)'
+        if pk_cols:
+            parts = [f'CAST({alias}."{c}" AS TEXT)' for c in pk_cols]
+            return " || '|' || ".join(parts)
+        return f"CAST({alias}.rowid AS TEXT)"
+
+    def _mysql_key_where(self, table: str, rel_path: str) -> str:
+        """MySQL 侧行标识匹配条件（接受单个 %s 参数，与触发器标识表达式对应）"""
+        cols = self._db_table_cache.get(rel_path, {}).get(table, [])
+        col_names = [c[0] for c in cols]
+        pk_cols = self._pk_cols_of(rel_path, table)
+        if "id" in col_names:
+            return "`id` = %s"
+        if len(pk_cols) == 1:
+            return f"`{pk_cols[0]}` = %s"
+        if pk_cols:
+            inner = ", ".join(f"CAST(`{c}` AS CHAR)" for c in pk_cols)
+            return f"CONCAT_WS('|', {inner}) = %s"
+        return "`_sync_rowid` = %s"
+
+    def _uses_rowid_key(self, rel_path: str, table: str) -> bool:
+        """无 id 列且无真实主键的表：用 rowid 标识，MySQL 端落 _sync_rowid 列"""
+        cols = self._db_table_cache.get(rel_path, {}).get(table, [])
+        return "id" not in [c[0] for c in cols] and not self._pk_cols_of(rel_path, table)
 
     def discover_tables(self):
         """扫描所有需要同步的数据库和表"""
@@ -429,6 +503,10 @@ class SyncEngine:
                         for r in raw_cols
                     ]
                     self._db_table_cache[rel_path][table] = cols
+                    # 收集真实主键列（pk 序号 > 0，按序号排序；WITHOUT ROWID 表必需）
+                    self._db_table_pk.setdefault(rel_path, {})[table] = [
+                        r[1] for r in sorted(raw_cols, key=lambda r: r[5]) if r[5] > 0
+                    ]
                     total_tables += 1
 
                 conn.close()
@@ -480,17 +558,9 @@ class SyncEngine:
 
                 for table in tables:
                     mysql_table = f"{prefix}_{table}"
-                    cols = self._db_table_cache[rel_path].get(table, [])
-                    col_names = [c[0] for c in cols]
-                    has_id = "id" in col_names
-
-                    if not has_id:
-                        # 没有 id 列的表，用 rowid
-                        id_expr = "CAST(NEW.rowid AS TEXT)"
-                        id_expr_old = "CAST(OLD.rowid AS TEXT)"
-                    else:
-                        id_expr = "CAST(NEW.id AS TEXT)"
-                        id_expr_old = "CAST(OLD.id AS TEXT)"
+                    # 行标识：id 列 > 真实主键 > rowid（WITHOUT ROWID 表无 rowid，必须用主键）
+                    id_expr = self._row_key_sqlite_expr(table, rel_path, "NEW")
+                    id_expr_old = self._row_key_sqlite_expr(table, rel_path, "OLD")
 
                     # INSERT 触发器
                     trigger_key = f"{rel_path}::{table}"
@@ -577,15 +647,22 @@ class SyncEngine:
                         continue
 
                     col_names = [c[0] for c in cols_info]
+                    use_rowid = self._uses_rowid_key(rel_path, table)
+                    if use_rowid:
+                        col_names = col_names + ["_sync_rowid"]
 
                     # 确保 MySQL 表存在
-                    await asyncio.to_thread(self.writer.ensure_table, mysql_table, cols_info)
+                    await asyncio.to_thread(
+                        self.writer.ensure_table,
+                        mysql_table, cols_info, self._pk_cols_of(rel_path, table),
+                    )
 
                     # 分批读取并批量推送
                     offset = 0
                     while True:
+                        extra_sql = ", rowid AS _sync_rowid" if use_rowid else ""
                         cur.execute(
-                            f'SELECT * FROM "{table}" LIMIT ? OFFSET ?',
+                            f'SELECT *{extra_sql} FROM "{table}" LIMIT ? OFFSET ?',
                             (FULL_SYNC_BATCH, offset),
                         )
                         rows = cur.fetchall()
@@ -694,15 +771,29 @@ class SyncEngine:
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
 
-            # 尝试 id 列
-            try:
+            # 按行标识查询：id 列 > 真实主键（多列拼接匹配）> rowid
+            cols = self._db_table_cache.get(db_path, {}).get(table, [])
+            col_names = [c[0] for c in cols]
+            pk_cols = self._pk_cols_of(db_path, table)
+            if "id" in col_names:
                 cur.execute(f'SELECT * FROM "{table}" WHERE id = ?', (row_id,))
-            except Exception:
+            elif pk_cols:
+                if len(pk_cols) == 1:
+                    where = f'"{pk_cols[0]}" = ?'
+                else:
+                    expr = " || '|' || ".join(f'CAST("{c}" AS TEXT)' for c in pk_cols)
+                    where = f"{expr} = ?"
+                cur.execute(f'SELECT * FROM "{table}" WHERE {where}', (row_id,))
+            else:
                 cur.execute(f'SELECT * FROM "{table}" WHERE rowid = ?', (int(row_id),))
 
             row = cur.fetchone()
             conn.close()
-            return dict(row) if row else None
+            result = dict(row) if row else None
+            if result is not None and self._uses_rowid_key(db_path, table):
+                # rowid 标识的表：MySQL 端落 _sync_rowid 列
+                result["_sync_rowid"] = row_id
+            return result
         except Exception as e:
             logger.debug(f"读取行失败 {db_path}.{table}#{row_id}: {e}")
             return None
@@ -732,7 +823,9 @@ class SyncEngine:
                         if ev["op"] == "DELETE":
                             await asyncio.to_thread(
                                 self.writer.delete_row,
-                                ev["mysql_table"], "id", ev["row_id"],
+                                ev["mysql_table"],
+                                self._mysql_key_where(ev["table"], db_path),
+                                ev["row_id"],
                             )
                         else:
                             row = self._get_row_from_sqlite(
@@ -749,7 +842,9 @@ class SyncEngine:
                                 # 行不存在了（可能被删），按删除处理
                                 await asyncio.to_thread(
                                     self.writer.delete_row,
-                                    ev["mysql_table"], "id", ev["row_id"],
+                                    ev["mysql_table"],
+                                    self._mysql_key_where(ev["table"], db_path),
+                                    ev["row_id"],
                                 )
 
                         synced_ids.append(ev["queue_id"])
@@ -765,7 +860,9 @@ class SyncEngine:
                                 cols_info = self._db_table_cache.get(db_path, {}).get(ev["table"], [])
                                 if cols_info:
                                     await asyncio.to_thread(
-                                        self.writer.ensure_table, ev["mysql_table"], cols_info
+                                        self.writer.ensure_table,
+                                        ev["mysql_table"], cols_info,
+                                        self._pk_cols_of(db_path, ev["table"]),
                                     )
                                     logger.info(f"自动建表后重试: {ev['mysql_table']}")
                                     continue
@@ -817,13 +914,20 @@ class SyncEngine:
                 if not cols_info:
                     continue
                 col_names = [c[0] for c in cols_info]
+                use_rowid = self._uses_rowid_key(rel_path, table)
+                if use_rowid:
+                    col_names = col_names + ["_sync_rowid"]
 
-                await asyncio.to_thread(self.writer.ensure_table, mysql_table, cols_info)
+                await asyncio.to_thread(
+                    self.writer.ensure_table,
+                    mysql_table, cols_info, self._pk_cols_of(rel_path, table),
+                )
 
                 offset = 0
                 while True:
+                    extra_sql = ", rowid AS _sync_rowid" if use_rowid else ""
                     cur.execute(
-                        f'SELECT * FROM "{table}" LIMIT ? OFFSET ?',
+                        f'SELECT *{extra_sql} FROM "{table}" LIMIT ? OFFSET ?',
                         (FULL_SYNC_BATCH, offset),
                     )
                     rows = cur.fetchall()
