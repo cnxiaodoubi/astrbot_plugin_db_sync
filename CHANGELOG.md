@@ -9,11 +9,6 @@
 - 旧表主键与新策略不符时自动重建（本地优先，全量重新灌入）
 - 目标表不存在（1146）时自动建表并重试，不丢事件
 
-## v1.2.0 (2026-12-17)
-
-### 🔧 代码规范与性能
-- 日志统一从 `astrbot.api` 导入（移除 `logging.getLogger` / 未使用的 `import logging`）
-- **MySQL 同步 IO 全部移入线程池**（`asyncio.to_thread`，共 19 处调用点），不再阻塞事件循环：`connect` / `ensure_connection` / `ensure_table` / `upsert_row(s)` / `delete_row` / `commit` / `rollback` / `disconnect`
 
 ## v1.1.0 (2026-12-15)
 
