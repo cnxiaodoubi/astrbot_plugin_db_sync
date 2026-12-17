@@ -6,12 +6,11 @@ handler 签名：async def handler(**kwargs)，POST body 用 `from quart import 
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import time
 from typing import Any
 
-logger = logging.getLogger("astrbot_plugin_db_sync")
+from astrbot.api import logger
 
 
 def register_web_apis(
@@ -126,9 +125,9 @@ def register_web_apis(
             password=data.get("mysql_password", ""),
             database=data.get("mysql_database", "astrbot_sync"),
         )
-        ok = writer.connect()
+        ok = await asyncio.to_thread(writer.connect)
         if ok:
-            writer.disconnect()
+            await asyncio.to_thread(writer.disconnect)
             return {"ok": True, "message": "MySQL 连接成功！"}
         return {"ok": False, "message": "MySQL 连接失败，请检查配置"}
 

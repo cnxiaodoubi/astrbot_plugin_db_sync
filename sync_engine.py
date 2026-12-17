@@ -10,7 +10,6 @@
 
 import asyncio
 import json
-import logging
 import os
 import sqlite3
 import threading
@@ -19,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-logger = logging.getLogger("astrbot_plugin_db_sync")
+from astrbot.api import logger
 
 # ============================================================
 # 配置区
@@ -580,7 +579,7 @@ class SyncEngine:
                     col_names = [c[0] for c in cols_info]
 
                     # 确保 MySQL 表存在
-                    self.writer.ensure_table(mysql_table, cols_info)
+                    await asyncio.to_thread(self.writer.ensure_table, mysql_table, cols_info)
 
                     # 分批读取并批量推送
                     offset = 0
@@ -597,12 +596,16 @@ class SyncEngine:
                         for row in rows:
                             batch.append([row[c] for c in col_names])
                             if len(batch) >= UPSERT_BATCH:
-                                self.writer.upsert_rows(mysql_table, col_names, batch)
+                                await asyncio.to_thread(
+                                    self.writer.upsert_rows, mysql_table, col_names, batch
+                                )
                                 batch = []
                         if batch:
-                            self.writer.upsert_rows(mysql_table, col_names, batch)
+                            await asyncio.to_thread(
+                                self.writer.upsert_rows, mysql_table, col_names, batch
+                            )
 
-                        self.writer.commit()
+                        await asyncio.to_thread(self.writer.commit)
                         total_rows += len(rows)
                         offset += FULL_SYNC_BATCH
 
@@ -613,7 +616,7 @@ class SyncEngine:
 
             except Exception as e:
                 logger.error(f"全量同步失败 {rel_path}: {e}")
-                self.writer.rollback()
+                await asyncio.to_thread(self.writer.rollback)
 
         self.status.initial_sync_done = True
         logger.info(f"全量同步完成，共推送 {total_rows} 行")
@@ -709,7 +712,7 @@ class SyncEngine:
         if not events:
             return
 
-        if not self.writer.ensure_connection(log_failure=False):
+        if not await asyncio.to_thread(self.writer.ensure_connection, log_failure=False):
             self.status.mysql_connected = False
             self.status.last_error = "MySQL 连接失败"
             return
@@ -727,8 +730,9 @@ class SyncEngine:
                 for attempt in (1, 2):
                     try:
                         if ev["op"] == "DELETE":
-                            self.writer.delete_row(
-                                ev["mysql_table"], "id", ev["row_id"]
+                            await asyncio.to_thread(
+                                self.writer.delete_row,
+                                ev["mysql_table"], "id", ev["row_id"],
                             )
                         else:
                             row = self._get_row_from_sqlite(
@@ -737,13 +741,15 @@ class SyncEngine:
                             if row:
                                 cols = list(row.keys())
                                 vals = list(row.values())
-                                self.writer.upsert_row(
-                                    ev["mysql_table"], cols, vals
+                                await asyncio.to_thread(
+                                    self.writer.upsert_row,
+                                    ev["mysql_table"], cols, vals,
                                 )
                             elif ev["op"] == "UPDATE":
                                 # 行不存在了（可能被删），按删除处理
-                                self.writer.delete_row(
-                                    ev["mysql_table"], "id", ev["row_id"]
+                                await asyncio.to_thread(
+                                    self.writer.delete_row,
+                                    ev["mysql_table"], "id", ev["row_id"],
                                 )
 
                         synced_ids.append(ev["queue_id"])
@@ -758,7 +764,9 @@ class SyncEngine:
                             try:
                                 cols_info = self._db_table_cache.get(db_path, {}).get(ev["table"], [])
                                 if cols_info:
-                                    self.writer.ensure_table(ev["mysql_table"], cols_info)
+                                    await asyncio.to_thread(
+                                        self.writer.ensure_table, ev["mysql_table"], cols_info
+                                    )
                                     logger.info(f"自动建表后重试: {ev['mysql_table']}")
                                     continue
                             except Exception as e2:
@@ -781,7 +789,7 @@ class SyncEngine:
                             )
                         break
 
-            self.writer.commit()
+            await asyncio.to_thread(self.writer.commit)
             self._mark_synced(db_path, synced_ids)
 
         self.status.last_sync_time = time.time()
@@ -810,7 +818,7 @@ class SyncEngine:
                     continue
                 col_names = [c[0] for c in cols_info]
 
-                self.writer.ensure_table(mysql_table, cols_info)
+                await asyncio.to_thread(self.writer.ensure_table, mysql_table, cols_info)
 
                 offset = 0
                 while True:
@@ -825,11 +833,15 @@ class SyncEngine:
                     for row in rows:
                         batch.append([row[c] for c in col_names])
                         if len(batch) >= UPSERT_BATCH:
-                            self.writer.upsert_rows(mysql_table, col_names, batch)
+                            await asyncio.to_thread(
+                                self.writer.upsert_rows, mysql_table, col_names, batch
+                            )
                             batch = []
                     if batch:
-                        self.writer.upsert_rows(mysql_table, col_names, batch)
-                    self.writer.commit()
+                        await asyncio.to_thread(
+                            self.writer.upsert_rows, mysql_table, col_names, batch
+                        )
+                    await asyncio.to_thread(self.writer.commit)
                     offset += FULL_SYNC_BATCH
                     await asyncio.sleep(0)
 
@@ -838,7 +850,7 @@ class SyncEngine:
 
         except Exception as e:
             logger.error(f"单库全量同步失败 {rel_path}: {e}")
-            self.writer.rollback()
+            await asyncio.to_thread(self.writer.rollback)
 
     async def _sync_loop(self):
         """主同步循环（带断线退避）"""
@@ -847,7 +859,9 @@ class SyncEngine:
         while self._running:
             try:
                 # 先确保 MySQL 连接：失败统一退避重试，日志只报前几次（防止刷屏）
-                if not self.writer.ensure_connection(log_failure=consecutive_failures < 3):
+                if not await asyncio.to_thread(
+                    self.writer.ensure_connection, log_failure=consecutive_failures < 3
+                ):
                     self.status.mysql_connected = False
                     self.status.last_error = "MySQL 连接失败"
                     consecutive_failures += 1
@@ -909,7 +923,7 @@ class SyncEngine:
         self.discover_tables()
 
         # 2. 连接 MySQL
-        self.status.mysql_connected = self.writer.connect()
+        self.status.mysql_connected = await asyncio.to_thread(self.writer.connect)
 
         # 3. 建表 + 初始全量同步
         if self.status.mysql_connected:
@@ -937,7 +951,7 @@ class SyncEngine:
                 await self._sync_task
             except asyncio.CancelledError:
                 pass
-        self.writer.disconnect()
+        await asyncio.to_thread(self.writer.disconnect)
         self.status.is_running = False
         logger.info("数据库同步引擎已停止")
 
