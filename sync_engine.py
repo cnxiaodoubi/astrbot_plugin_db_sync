@@ -18,6 +18,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+# 顶层导入 pymysql：AstrBot 加载插件时若依赖缺失会触发自动安装
+# （依赖恢复机制以"模块导入失败"为信号，延迟导入会绕过该机制）
+import pymysql
+
 from astrbot.api import logger
 
 # ============================================================
@@ -143,8 +147,6 @@ class MySQLWriter:
     def connect(self, log_failure: bool = True) -> bool:
         """建立连接（log_failure=False 时静默失败，用于高频重试路径）"""
         try:
-            import pymysql
-
             self._conn = pymysql.connect(
                 host=self.host,
                 port=self.port,
