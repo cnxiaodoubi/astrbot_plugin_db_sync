@@ -142,30 +142,40 @@ class MySQLWriter:
         self.password = password
         self.database = database
         self._conn = None
-        self._lock = threading.Lock()
+        # pymysql 连接不是线程安全的：所有连接操作（含 ping/connect）都必须在锁内，
+        # 否则 ping 与正在执行的查询并发会打乱包序号，pymysql 会强制关闭连接
+        self._lock = threading.RLock()
 
     def connect(self, log_failure: bool = True) -> bool:
         """建立连接（log_failure=False 时静默失败，用于高频重试路径）"""
-        try:
-            self._conn = pymysql.connect(
-                host=self.host,
-                port=self.port,
-                user=self.user,
-                password=self.password,
-                database=self.database,
-                charset="utf8mb4",
-                autocommit=False,
-                connect_timeout=10,
-                read_timeout=30,
-                write_timeout=30,
-            )
-            logger.info(f"MySQL 已连接: {self.host}:{self.port}/{self.database}")
-            return True
-        except Exception as e:
-            if log_failure:
-                logger.error(f"MySQL 连接失败: {e}")
+        with self._lock:
+            old = self._conn
             self._conn = None
-            return False
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            try:
+                self._conn = pymysql.connect(
+                    host=self.host,
+                    port=self.port,
+                    user=self.user,
+                    password=self.password,
+                    database=self.database,
+                    charset="utf8mb4",
+                    autocommit=False,
+                    connect_timeout=10,
+                    read_timeout=30,
+                    write_timeout=30,
+                )
+                logger.info(f"MySQL 已连接: {self.host}:{self.port}/{self.database}")
+                return True
+            except Exception as e:
+                if log_failure:
+                    logger.error(f"MySQL 连接失败: {e}")
+                self._conn = None
+                return False
 
     def disconnect(self):
         with self._lock:
@@ -178,18 +188,20 @@ class MySQLWriter:
 
     @property
     def is_connected(self) -> bool:
-        if self._conn is None:
-            return False
-        try:
-            self._conn.ping(reconnect=False)
-            return True
-        except Exception:
-            return False
+        with self._lock:
+            if self._conn is None:
+                return False
+            try:
+                self._conn.ping(reconnect=False)
+                return True
+            except Exception:
+                return False
 
     def ensure_connection(self, log_failure: bool = True) -> bool:
-        if self.is_connected:
-            return True
-        return self.connect(log_failure=log_failure)
+        with self._lock:
+            if self.is_connected:
+                return True
+            return self.connect(log_failure=log_failure)
 
     def _escape_identifier(self, name: str) -> str:
         """转义 MySQL 标识符"""
@@ -417,6 +429,9 @@ class SyncEngine:
         self._db_table_names: dict[str, list[str]] = {}  # db_path -> table names
         self._db_table_pk: dict[str, dict[str, list[str]]] = {}  # db_path -> table -> 主键列(有序)
         self._event_fail_counts: dict[int, int] = {}  # queue_id -> 连续失败次数
+        # 全量/单库同步与增量同步循环互斥：它们共用同一个 pymysql 连接，
+        # 并发执行会打乱协议状态（曾导致 InterfaceError(0, '')）
+        self._op_lock = asyncio.Lock()
 
         # MySQL writer
         self.writer = MySQLWriter(**mysql_config)
@@ -630,75 +645,94 @@ class SyncEngine:
 
     async def full_sync(self):
         """初始全量同步：把所有已有数据推到 MySQL"""
-        logger.info("开始初始全量同步...")
-        total_rows = 0
+        # 与增量同步循环/单库同步互斥：共用同一个 pymysql 连接，
+        # 并发操作会破坏包序号状态（pymysql 会强制关闭连接 → InterfaceError(0, '')）
+        async with self._op_lock:
+            logger.info("开始初始全量同步...")
+            if not await asyncio.to_thread(
+                self.writer.ensure_connection, log_failure=True
+            ):
+                self.status.mysql_connected = False
+                self.status.last_error = "MySQL 连接失败"
+                logger.error("全量同步失败：MySQL 未连接")
+                return
+            self.status.mysql_connected = True
+            total_rows = 0
 
-        for rel_path, tables in self._db_table_names.items():
-            db_path = os.path.join(self.data_dir, rel_path)
-            prefix = SYNC_DATABASES[rel_path]["prefix"]
+            for rel_path, tables in self._db_table_names.items():
+                db_path = os.path.join(self.data_dir, rel_path)
+                prefix = SYNC_DATABASES[rel_path]["prefix"]
 
-            try:
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                conn.row_factory = sqlite3.Row
-                cur = conn.cursor()
+                conn = None
+                try:
+                    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                    conn.row_factory = sqlite3.Row
+                    cur = conn.cursor()
 
-                for table in tables:
-                    mysql_table = f"{prefix}_{table}"
-                    cols_info = self._db_table_cache[rel_path].get(table, [])
-                    if not cols_info:
-                        continue
+                    for table in tables:
+                        mysql_table = f"{prefix}_{table}"
+                        cols_info = self._db_table_cache[rel_path].get(table, [])
+                        if not cols_info:
+                            continue
 
-                    col_names = [c[0] for c in cols_info]
-                    use_rowid = self._uses_rowid_key(rel_path, table)
-                    if use_rowid:
-                        col_names = col_names + ["_sync_rowid"]
+                        col_names = [c[0] for c in cols_info]
+                        use_rowid = self._uses_rowid_key(rel_path, table)
+                        if use_rowid:
+                            col_names = col_names + ["_sync_rowid"]
 
-                    # 确保 MySQL 表存在
-                    await asyncio.to_thread(
-                        self.writer.ensure_table,
-                        mysql_table, cols_info, self._pk_cols_of(rel_path, table),
-                    )
-
-                    # 分批读取并批量推送
-                    offset = 0
-                    while True:
-                        extra_sql = ", rowid AS _sync_rowid" if use_rowid else ""
-                        cur.execute(
-                            f'SELECT *{extra_sql} FROM "{table}" LIMIT ? OFFSET ?',
-                            (FULL_SYNC_BATCH, offset),
+                        # 确保 MySQL 表存在
+                        await asyncio.to_thread(
+                            self.writer.ensure_table,
+                            mysql_table, cols_info, self._pk_cols_of(rel_path, table),
                         )
-                        rows = cur.fetchall()
-                        if not rows:
-                            break
 
-                        batch: list[list[Any]] = []
-                        for row in rows:
-                            batch.append([row[c] for c in col_names])
-                            if len(batch) >= UPSERT_BATCH:
+                        # 分批读取并批量推送
+                        offset = 0
+                        while True:
+                            extra_sql = ", rowid AS _sync_rowid" if use_rowid else ""
+                            cur.execute(
+                                f'SELECT *{extra_sql} FROM "{table}" LIMIT ? OFFSET ?',
+                                (FULL_SYNC_BATCH, offset),
+                            )
+                            rows = cur.fetchall()
+                            if not rows:
+                                break
+
+                            batch: list[list[Any]] = []
+                            for row in rows:
+                                batch.append([row[c] for c in col_names])
+                                if len(batch) >= UPSERT_BATCH:
+                                    await asyncio.to_thread(
+                                        self.writer.upsert_rows, mysql_table, col_names, batch
+                                    )
+                                    batch = []
+                            if batch:
                                 await asyncio.to_thread(
                                     self.writer.upsert_rows, mysql_table, col_names, batch
                                 )
-                                batch = []
-                        if batch:
-                            await asyncio.to_thread(
-                                self.writer.upsert_rows, mysql_table, col_names, batch
-                            )
 
-                        await asyncio.to_thread(self.writer.commit)
-                        total_rows += len(rows)
-                        offset += FULL_SYNC_BATCH
+                            await asyncio.to_thread(self.writer.commit)
+                            total_rows += len(rows)
+                            offset += FULL_SYNC_BATCH
 
-                        # 让出控制权
-                        await asyncio.sleep(0)
+                            # 让出控制权
+                            await asyncio.sleep(0)
 
-                conn.close()
+                except Exception as e:
+                    logger.error(f"全量同步失败 {rel_path}: {e}")
+                    try:
+                        await asyncio.to_thread(self.writer.rollback)
+                    except Exception as rb_err:
+                        logger.warning(f"全量同步回滚失败(忽略): {rb_err}")
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
 
-            except Exception as e:
-                logger.error(f"全量同步失败 {rel_path}: {e}")
-                await asyncio.to_thread(self.writer.rollback)
-
-        self.status.initial_sync_done = True
-        logger.info(f"全量同步完成，共推送 {total_rows} 行")
+            self.status.initial_sync_done = True
+            logger.info(f"全量同步完成，共推送 {total_rows} 行")
 
     # ----------------------------------------------------------
     # 增量同步（触发器队列）
@@ -899,64 +933,82 @@ class SyncEngine:
 
     async def _full_sync_single_db(self, rel_path: str):
         """全量同步单个数据库"""
-        if rel_path not in self._db_table_names:
-            return
+        async with self._op_lock:
+            if rel_path not in self._db_table_names:
+                return
+            if not await asyncio.to_thread(
+                self.writer.ensure_connection, log_failure=True
+            ):
+                self.status.mysql_connected = False
+                self.status.last_error = "MySQL 连接失败"
+                logger.error(f"单库全量同步失败 {rel_path}: MySQL 未连接")
+                return
+            self.status.mysql_connected = True
 
-        db_path = os.path.join(self.data_dir, rel_path)
-        prefix = SYNC_DATABASES[rel_path]["prefix"]
+            db_path = os.path.join(self.data_dir, rel_path)
+            prefix = SYNC_DATABASES[rel_path]["prefix"]
 
-        try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
 
-            for table in self._db_table_names[rel_path]:
-                mysql_table = f"{prefix}_{table}"
-                cols_info = self._db_table_cache[rel_path].get(table, [])
-                if not cols_info:
-                    continue
-                col_names = [c[0] for c in cols_info]
-                use_rowid = self._uses_rowid_key(rel_path, table)
-                if use_rowid:
-                    col_names = col_names + ["_sync_rowid"]
+                for table in self._db_table_names[rel_path]:
+                    mysql_table = f"{prefix}_{table}"
+                    cols_info = self._db_table_cache[rel_path].get(table, [])
+                    if not cols_info:
+                        continue
+                    col_names = [c[0] for c in cols_info]
+                    use_rowid = self._uses_rowid_key(rel_path, table)
+                    if use_rowid:
+                        col_names = col_names + ["_sync_rowid"]
 
-                await asyncio.to_thread(
-                    self.writer.ensure_table,
-                    mysql_table, cols_info, self._pk_cols_of(rel_path, table),
-                )
-
-                offset = 0
-                while True:
-                    extra_sql = ", rowid AS _sync_rowid" if use_rowid else ""
-                    cur.execute(
-                        f'SELECT *{extra_sql} FROM "{table}" LIMIT ? OFFSET ?',
-                        (FULL_SYNC_BATCH, offset),
+                    await asyncio.to_thread(
+                        self.writer.ensure_table,
+                        mysql_table, cols_info, self._pk_cols_of(rel_path, table),
                     )
-                    rows = cur.fetchall()
-                    if not rows:
-                        break
-                    batch: list[list[Any]] = []
-                    for row in rows:
-                        batch.append([row[c] for c in col_names])
-                        if len(batch) >= UPSERT_BATCH:
+
+                    offset = 0
+                    while True:
+                        extra_sql = ", rowid AS _sync_rowid" if use_rowid else ""
+                        cur.execute(
+                            f'SELECT *{extra_sql} FROM "{table}" LIMIT ? OFFSET ?',
+                            (FULL_SYNC_BATCH, offset),
+                        )
+                        rows = cur.fetchall()
+                        if not rows:
+                            break
+                        batch: list[list[Any]] = []
+                        for row in rows:
+                            batch.append([row[c] for c in col_names])
+                            if len(batch) >= UPSERT_BATCH:
+                                await asyncio.to_thread(
+                                    self.writer.upsert_rows, mysql_table, col_names, batch
+                                )
+                                batch = []
+                        if batch:
                             await asyncio.to_thread(
                                 self.writer.upsert_rows, mysql_table, col_names, batch
                             )
-                            batch = []
-                    if batch:
-                        await asyncio.to_thread(
-                            self.writer.upsert_rows, mysql_table, col_names, batch
-                        )
-                    await asyncio.to_thread(self.writer.commit)
-                    offset += FULL_SYNC_BATCH
-                    await asyncio.sleep(0)
+                        await asyncio.to_thread(self.writer.commit)
+                        offset += FULL_SYNC_BATCH
+                        await asyncio.sleep(0)
 
-            conn.close()
-            logger.info(f"单库全量同步完成: {rel_path}")
+                logger.info(f"单库全量同步完成: {rel_path}")
 
-        except Exception as e:
-            logger.error(f"单库全量同步失败 {rel_path}: {e}")
-            await asyncio.to_thread(self.writer.rollback)
+            except Exception as e:
+                logger.error(f"单库全量同步失败 {rel_path}: {e}")
+                try:
+                    await asyncio.to_thread(self.writer.rollback)
+                except Exception as rb_err:
+                    logger.warning(f"单库全量同步回滚失败(忽略): {rb_err}")
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     async def _sync_loop(self):
         """主同步循环（带断线退避）"""
@@ -964,31 +1016,33 @@ class SyncEngine:
         consecutive_failures = 0
         while self._running:
             try:
-                # 先确保 MySQL 连接：失败统一退避重试，日志只报前几次（防止刷屏）
-                if not await asyncio.to_thread(
-                    self.writer.ensure_connection, log_failure=consecutive_failures < 3
-                ):
-                    self.status.mysql_connected = False
-                    self.status.last_error = "MySQL 连接失败"
-                    consecutive_failures += 1
-                    wait = 30 * min(consecutive_failures, 4)
-                    if consecutive_failures <= 3:
-                        logger.warning(f"MySQL 未连接，{wait}秒后重试...")
-                    await asyncio.sleep(wait)
-                    continue
+                # 与全量/单库同步互斥，避免并发使用同一个 pymysql 连接
+                async with self._op_lock:
+                    # 先确保 MySQL 连接：失败统一退避重试，日志只报前几次（防止刷屏）
+                    if not await asyncio.to_thread(
+                        self.writer.ensure_connection, log_failure=consecutive_failures < 3
+                    ):
+                        self.status.mysql_connected = False
+                        self.status.last_error = "MySQL 连接失败"
+                        consecutive_failures += 1
+                        wait = 30 * min(consecutive_failures, 4)
+                        if consecutive_failures <= 3:
+                            logger.warning(f"MySQL 未连接，{wait}秒后重试...")
+                        await asyncio.sleep(wait)
+                        continue
 
-                self.status.mysql_connected = True
-                consecutive_failures = 0
+                    self.status.mysql_connected = True
+                    consecutive_failures = 0
 
-                events = await self._read_queue()
-                if events:
-                    await self._process_events(events)
+                    events = await self._read_queue()
+                    if events:
+                        await self._process_events(events)
 
-                self.status.queue_length = sum(
-                    self._get_unsynced_count(rel) for rel in self._db_table_names
-                )
+                    self.status.queue_length = sum(
+                        self._get_unsynced_count(rel) for rel in self._db_table_names
+                    )
 
-                await asyncio.sleep(SYNC_INTERVAL)
+                    await asyncio.sleep(SYNC_INTERVAL)
 
             except asyncio.CancelledError:
                 break

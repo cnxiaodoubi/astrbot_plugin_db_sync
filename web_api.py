@@ -153,7 +153,14 @@ def register_web_apis(
 
     async def sync_all(**kwargs):
         engine = await get_engine()
-        asyncio.create_task(engine.full_sync())
+
+        async def _run_full_sync():
+            try:
+                await engine.full_sync()
+            except Exception as e:
+                logger.error(f"全量同步任务异常: {e}")
+
+        asyncio.create_task(_run_full_sync())
         return {"ok": True, "message": "全量同步已在后台开始，请稍后刷新查看进度"}
 
     async def restart(**kwargs):
