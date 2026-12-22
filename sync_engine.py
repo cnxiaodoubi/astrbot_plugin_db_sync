@@ -65,6 +65,22 @@ UPSERT_BATCH = 100
 # 单个变更事件的最大重试次数，超过后放弃并标记同步（防止坏数据无限重试）
 MAX_EVENT_RETRY = 3
 
+# SQLite busy timeout（秒）：本地库由主程序与多个插件共用写，
+# 默认只等 5 秒，写入繁忙时会报 "database is locked"
+SQLITE_BUSY_TIMEOUT = 30.0
+
+
+def _sqlite_connect(db_path: str, readonly: bool = False) -> sqlite3.Connection:
+    """创建 SQLite 连接并设置 busy_timeout（等锁而不是立刻失败）"""
+    if readonly:
+        conn = sqlite3.connect(
+            f"file:{db_path}?mode=ro", uri=True, timeout=SQLITE_BUSY_TIMEOUT
+        )
+    else:
+        conn = sqlite3.connect(db_path, timeout=SQLITE_BUSY_TIMEOUT)
+    conn.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT * 1000)}")
+    return conn
+
 # ============================================================
 # 数据结构
 # ============================================================
@@ -495,7 +511,7 @@ class SyncEngine:
                 continue
 
             try:
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                conn = _sqlite_connect(db_path, readonly=True)
                 cur = conn.cursor()
                 cur.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' "
@@ -549,7 +565,7 @@ class SyncEngine:
             prefix = SYNC_DATABASES[rel_path]["prefix"]
 
             try:
-                conn = sqlite3.connect(db_path)
+                conn = _sqlite_connect(db_path)
                 conn.execute("PRAGMA journal_mode=WAL")
                 cur = conn.cursor()
 
@@ -665,7 +681,7 @@ class SyncEngine:
 
                 conn = None
                 try:
-                    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                    conn = _sqlite_connect(db_path, readonly=True)
                     conn.row_factory = sqlite3.Row
                     cur = conn.cursor()
 
@@ -748,7 +764,7 @@ class SyncEngine:
                 continue
 
             try:
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                conn = _sqlite_connect(db_path, readonly=True)
                 cur = conn.cursor()
                 cur.execute(
                     "SELECT id, tbl, mysql_tbl, row_id, op, ts "
@@ -778,24 +794,43 @@ class SyncEngine:
         if not queue_ids:
             return
         full_path = os.path.join(self.data_dir, db_path)
-        try:
-            conn = sqlite3.connect(full_path)
-            cur = conn.cursor()
-            placeholders = ",".join(["?"] * len(queue_ids))
-            cur.execute(
-                f"UPDATE _sync_queue SET synced = 1 WHERE id IN ({placeholders})",
-                queue_ids,
-            )
-            conn.commit()
-            # 清理已同步的旧记录（保留最近100条）
-            cur.execute(
-                "DELETE FROM _sync_queue WHERE synced = 1 "
-                "AND id < (SELECT MAX(id) FROM _sync_queue) - 100"
-            )
-            conn.commit()
-            conn.close()
-        except Exception as e:
-            logger.error(f"标记同步状态失败: {e}")
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
+            conn = None
+            try:
+                conn = _sqlite_connect(full_path)
+                cur = conn.cursor()
+                placeholders = ",".join(["?"] * len(queue_ids))
+                cur.execute(
+                    f"UPDATE _sync_queue SET synced = 1 WHERE id IN ({placeholders})",
+                    queue_ids,
+                )
+                conn.commit()
+                # 清理已同步的旧记录（保留最近100条）
+                cur.execute(
+                    "DELETE FROM _sync_queue WHERE synced = 1 "
+                    "AND id < (SELECT MAX(id) FROM _sync_queue) - 100"
+                )
+                conn.commit()
+                return
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e).lower() and attempt < max_attempts:
+                    logger.warning(
+                        f"标记同步状态失败(第{attempt}次，将重试) {db_path}: {e}"
+                    )
+                    time.sleep(1)
+                    continue
+                logger.error(f"标记同步状态失败 {db_path}: {e}")
+                return
+            except Exception as e:
+                logger.error(f"标记同步状态失败 {db_path}: {e}")
+                return
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     def _get_row_from_sqlite(
         self, db_path: str, table: str, row_id: str
@@ -803,7 +838,7 @@ class SyncEngine:
         """从 SQLite 读取一行数据"""
         full_path = os.path.join(self.data_dir, db_path)
         try:
-            conn = sqlite3.connect(f"file:{full_path}?mode=ro", uri=True)
+            conn = _sqlite_connect(full_path, readonly=True)
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
 
@@ -923,7 +958,7 @@ class SyncEngine:
                         break
 
             await asyncio.to_thread(self.writer.commit)
-            self._mark_synced(db_path, synced_ids)
+            await asyncio.to_thread(self._mark_synced, db_path, synced_ids)
 
         self.status.last_sync_time = time.time()
 
@@ -950,7 +985,7 @@ class SyncEngine:
 
             conn = None
             try:
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                conn = _sqlite_connect(db_path, readonly=True)
                 conn.row_factory = sqlite3.Row
                 cur = conn.cursor()
 
@@ -1058,7 +1093,7 @@ class SyncEngine:
     def _get_unsynced_count(self, db_path: str) -> int:
         full_path = os.path.join(self.data_dir, db_path)
         try:
-            conn = sqlite3.connect(f"file:{full_path}?mode=ro", uri=True)
+            conn = _sqlite_connect(full_path, readonly=True)
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM _sync_queue WHERE synced = 0")
             n = cur.fetchone()[0]
