@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.3.3 (2026-12-22)
+
+### 🐛 修复
+- **修复 `标记同步状态失败: database is locked`**：本地 SQLite 库由 AstrBot 主程序与其他插件共用写，把 `_sync_queue` 记录标为 `synced=1` 时默认只等 5 秒写锁，写入繁忙即报错；现在所有 SQLite 连接统一设置 `busy_timeout=30s`
+- 标记失败时短暂重试（等锁类 `OperationalError` 重试 1 次），日志带上具体 `db_path`；连接在 `finally` 中关闭
+- `_mark_synced` 改由线程池执行，等锁不再阻塞事件循环
+
 ## v1.3.2 (2026-12-22)
 
 ### 🐛 修复
